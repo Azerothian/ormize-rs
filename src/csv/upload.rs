@@ -15,7 +15,7 @@ use super::read::{cell, read_csv, CsvCells, CsvRecord};
 use super::{CsvError, CsvLimits};
 
 /// What a CSV can carry. Restore and select stay JSON-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CsvOperation {
     Create,
     Update,
@@ -41,7 +41,7 @@ pub struct Columns {
 }
 
 /// One row's write: its `input` and / or `where`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RowArgs {
     pub input: Option<Value>,
     pub where_: Option<Value>,

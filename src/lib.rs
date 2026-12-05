@@ -30,6 +30,7 @@ pub mod entity;
 pub mod filter;
 pub mod model;
 pub mod permission;
+pub mod plugin;
 pub mod read;
 pub mod rls;
 pub mod scope;

@@ -427,6 +427,8 @@ pub struct Registry {
     pub models: IndexMap<String, Model>,
     /// gqlize's `options.cache`: the read cache, off unless set.
     pub cache: Option<std::sync::Arc<crate::cache::ReadCache>>,
+    /// The host's plugins ([`crate::plugin`]).
+    pub plugins: crate::plugin::Plugins,
 }
 
 /// A problem in the definitions.
@@ -564,6 +566,7 @@ impl Registry {
         let mut registry = Registry {
             models,
             cache: None,
+            plugins: Default::default(),
         };
         registry.attach_tables();
         Ok(registry)

@@ -53,7 +53,7 @@ pub struct RawKeys;
 impl KeyTranslator for RawKeys {}
 
 /// One `Mutation.models.<Model>(...)` call's arguments.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MutationArgs {
     /// The `apply` argument: instance-method transforms to run on each
     /// created or updated row.
@@ -296,6 +296,25 @@ impl<'a> Writer<'a> {
     }
 
     pub async fn mutate(&self, model: &str, args: &MutationArgs) -> Result<Vec<Row>, OrmError> {
+        // a plugin takes over the models it claims, unless this request is
+        // the one executing a handed-off write
+        let direct = self.scope.is_some_and(|s| s.direct);
+        if let Some(plugin) = self
+            .registry
+            .plugins
+            .mutation
+            .as_ref()
+            .filter(|p| !direct && p.claims(model))
+        {
+            let call = crate::plugin::MutationCall {
+                model: model.to_string(),
+                args: args.clone(),
+                context: self.context(),
+            };
+            let out = plugin.mutate(call).await;
+            self.invalidate_cache(&[model]).await;
+            return out;
+        }
         let out = self.mutate_entries(model, args).await;
         self.invalidate_cache(&[model]).await;
         out
@@ -435,6 +454,24 @@ impl<'a> Writer<'a> {
         rows: &[(usize, RowArgs)],
     ) -> Result<Vec<Row>, CsvError> {
         let plain = |e: OrmError| CsvError::plain(e.message);
+        let direct = self.scope.is_some_and(|s| s.direct);
+        if let Some(plugin) = self
+            .registry
+            .plugins
+            .mutation
+            .as_ref()
+            .filter(|p| !direct && p.claims(model))
+        {
+            let call = crate::plugin::CsvCall {
+                model: model.to_string(),
+                op,
+                rows: rows.to_vec(),
+                context: self.context(),
+            };
+            let out = plugin.csv(call).await.map_err(plain);
+            self.invalidate_cache(&[model]).await;
+            return out;
+        }
         let m = self.model(model).map_err(plain)?;
         let txn = self.begin().await.map_err(plain)?;
         let mut written = Vec::new();
@@ -489,6 +526,17 @@ impl<'a> Writer<'a> {
         ref_value: &(dyn Fn(&str, &Row) -> Value + Send + Sync),
     ) -> Result<(Vec<Vec<Row>>, Vec<(String, String, Row)>), CsvError> {
         let plain = |e: OrmError| CsvError::plain(e.message);
+        let direct = self.scope.is_some_and(|s| s.direct);
+        if let Some(plugin) = self.registry.plugins.mutation.as_ref().filter(|_| !direct) {
+            for &i in &plan.order {
+                let model = files[i].model.as_str();
+                if plugin.claims(model) {
+                    return Err(CsvError::plain(format!(
+                        "a CSV import into {model} is not supported: its writes run elsewhere"
+                    )));
+                }
+            }
+        }
         let txn = self.begin().await.map_err(plain)?;
         let mut results: Vec<Vec<Row>> = vec![Vec::new(); files.len()];
         let mut refs: Vec<(String, String, Row)> = Vec::new();

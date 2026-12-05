@@ -806,6 +806,7 @@ pub struct Models {
     writable_foreign_keys: bool,
     global_hooks: Vec<(String, GlobalHookFn)>,
     cache: Option<Arc<crate::cache::ReadCache>>,
+    plugins: crate::plugin::Plugins,
 }
 
 /// gqlize `globalHooks`: a hook for every model, handed the model's name.
@@ -820,6 +821,13 @@ impl Models {
     /// (see [`crate::cache`]).
     pub fn cache(mut self, options: crate::cache::CacheOptions) -> Self {
         self.cache = Some(Arc::new(crate::cache::ReadCache::new(options)));
+        self
+    }
+
+    /// Run the writes of the models `plugin` claims through it
+    /// ([`crate::plugin::MutationPlugin`]).
+    pub fn mutation_plugin(mut self, plugin: Arc<dyn crate::plugin::MutationPlugin>) -> Self {
+        self.plugins.mutation = Some(plugin);
         self
     }
 
@@ -1038,6 +1046,7 @@ impl Models {
         let mut registry = Registry {
             models,
             cache: self.cache.clone(),
+            plugins: self.plugins.clone(),
         };
         registry.attach_tables();
         if self.writable_foreign_keys {

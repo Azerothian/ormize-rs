@@ -54,6 +54,10 @@ pub struct ScopeCx {
     /// anything else as `None` (gqlize's incremental delivery tells from it
     /// which deferred work resolves together).
     pub trace: Option<Arc<std::sync::Mutex<Vec<Option<String>>>>>,
+    /// Write directly: this request executes a write a
+    /// [`crate::plugin::MutationPlugin`] handed off, so the writer must not
+    /// hand it off again.
+    pub direct: bool,
 }
 
 impl ScopeCx {
@@ -100,6 +104,7 @@ impl ScopeCx {
             after_commit: Default::default(),
             queries: Default::default(),
             trace: None,
+            direct: false,
         }
     }
 
