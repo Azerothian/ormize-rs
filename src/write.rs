@@ -146,11 +146,7 @@ fn now() -> String {
 
 impl<'a> Writer<'a> {
     fn reader(&self) -> Reader<'a> {
-        Reader {
-            registry: self.registry,
-            backend: self.backend,
-            vary: None,
-        }
+        Reader::new(self.registry, self.backend)
     }
 
     fn model(&self, name: &str) -> Result<&'a Model, OrmError> {
@@ -287,6 +283,13 @@ impl<'a> Writer<'a> {
             tags.sort();
             tags.dedup();
             cache.invalidate(&tags).await;
+            // a write on the request's transaction: again once it commits
+            if let Some(sc) = self.scope.filter(|s| s.txn.is_some()) {
+                sc.after_commit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .extend(tags);
+            }
         }
     }
 

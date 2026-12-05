@@ -38,6 +38,9 @@ pub struct FieldMeta {
     /// `allowNull: false` (or a timestamp), unlike `allow_null` above.
     pub ddl_not_null: bool,
     pub unique: bool,
+    /// The column's own deprecation (`define[field].deprecated`; the
+    /// definition's `deprecations.fields` map wins over it).
+    pub deprecated: Option<String>,
 }
 
 /// One relationship, resolved (gqlize's `Association`).
@@ -161,11 +164,10 @@ pub struct MethodCall {
 impl MethodCall {
     /// A reader over the registry, for queries in a method.
     pub fn reader(&self) -> crate::read::Reader<'_> {
-        crate::read::Reader {
-            registry: &self.registry,
-            backend: sea_orm::ConnectionTrait::get_database_backend(&self.conn),
-            vary: None,
-        }
+        crate::read::Reader::new(
+            &self.registry,
+            sea_orm::ConnectionTrait::get_database_backend(&self.conn),
+        )
     }
 }
 
@@ -294,6 +296,26 @@ pub type HookFn =
     std::sync::Arc<dyn Fn(HookCall) -> Result<serde_json::Value, crate::OrmError> + Send + Sync>;
 
 impl Model {
+    /// utilize `deprecationFor(definition, "fields", key, declared)`: the
+    /// definition's `deprecations.fields` map wins, else the column's own;
+    /// an empty reason is no deprecation.
+    pub fn field_deprecation(&self, key: &str) -> Option<String> {
+        self.definition
+            .deprecations
+            .fields
+            .get(key)
+            .filter(|r| !r.is_empty())
+            .cloned()
+            .or_else(|| self.fields.get(key).and_then(|f| f.deprecated.clone()))
+            .or_else(|| {
+                self.definition
+                    .define
+                    .get(key)
+                    .and_then(|f| f.deprecated.clone())
+            })
+            .filter(|r| !r.is_empty())
+    }
+
     /// Run the model hooks named `names`, in order, over `value`.
     pub fn run_hooks(
         &self,
@@ -603,6 +625,7 @@ fn base_model(def: Definition) -> Model {
                 auto_increment: true,
                 ddl_not_null: true,
                 unique: false,
+                deprecated: None,
             },
         );
     }
@@ -661,6 +684,7 @@ fn field_meta(name: &str, f: &FieldDefinition) -> FieldMeta {
         auto_increment: f.auto_increment,
         ddl_not_null: f.allow_null == Some(false),
         unique: matches!(&f.unique, Some(v) if v.as_bool() != Some(false) && !v.is_null()),
+        deprecated: f.deprecated.clone(),
     }
 }
 
@@ -681,6 +705,7 @@ fn timestamp(name: &str) -> FieldMeta {
         auto_increment: false,
         ddl_not_null: true,
         unique: false,
+        deprecated: None,
     }
 }
 
@@ -746,6 +771,7 @@ fn add_foreign_key(
                     auto_increment: false,
                     ddl_not_null: false,
                     unique: false,
+                    deprecated: None,
                 },
             );
         }

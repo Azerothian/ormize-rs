@@ -91,6 +91,14 @@ pub trait DynEntity: Send + Sync {
         q: Find,
     ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, DbErr>>;
     fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, DbErr>>;
+    /// A row of this entity inside a raw result, its columns named
+    /// `{prefix}{column}` (a JOIN's `"books.id"`); `None` when they are all
+    /// NULL (a LEFT JOIN that matched nothing).
+    fn decode_prefixed(
+        &self,
+        r: &sea_orm::QueryResult,
+        prefix: &str,
+    ) -> Result<Option<Map<String, Value>>, DbErr>;
     /// Insert one row from column values; returns the inserted row.
     fn insert<'a>(
         &'a self,
@@ -165,6 +173,30 @@ where
 
     fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, DbErr>> {
         Box::pin(async move { with_db!(db, |c| E::find().filter(condition).count(c).await) })
+    }
+
+    fn decode_prefixed(
+        &self,
+        r: &sea_orm::QueryResult,
+        prefix: &str,
+    ) -> Result<Option<Map<String, Value>>, DbErr> {
+        use sea_orm::FromQueryResult;
+        // a LEFT JOIN miss: the primary key is NULL
+        let pk = E::PrimaryKey::iter()
+            .next()
+            .map(|k| k.into_column().as_str().to_string())
+            .unwrap_or_default();
+        if r.try_get::<Option<sea_orm::prelude::Json>>(prefix, &pk)
+            .is_ok_and(|v| v.is_none())
+            || r.try_get::<Option<i64>>(prefix, &pk)
+                .is_ok_and(|v| v.is_none())
+            || r.try_get::<Option<String>>(prefix, &pk)
+                .is_ok_and(|v| v.is_none())
+        {
+            return Ok(None);
+        }
+        let m = <E::Model as FromQueryResult>::from_query_result(r, prefix)?;
+        Ok(Some(model_json::<E>(&m)))
     }
 
     fn insert<'a>(
@@ -272,6 +304,8 @@ pub struct ModelBuilder<E> {
     filters: IndexMap<String, crate::definition::GlobalFilter>,
     deprecated: Option<String>,
     deprecations: IndexMap<String, String>,
+    /// Column-level deprecations (gqlize `define[field].deprecated`).
+    column_deprecations: IndexMap<String, String>,
     ignore: Vec<String>,
     renames: HashMap<String, String>,
     writable: Vec<String>,
@@ -291,6 +325,7 @@ pub fn model<E: EntityTrait>(name: impl Into<String>) -> ModelBuilder<E> {
         filters: IndexMap::new(),
         deprecated: None,
         deprecations: IndexMap::new(),
+        column_deprecations: IndexMap::new(),
         ignore: Vec::new(),
         renames: HashMap::new(),
         writable: Vec::new(),
@@ -649,6 +684,14 @@ impl<E: EntityTrait> ModelBuilder<E> {
         self
     }
 
+    /// Deprecate a column where it is declared (gqlize
+    /// `define[field].deprecated`); [`Self::field_deprecated`] wins over it.
+    pub fn column_deprecated(mut self, field: &str, reason: impl Into<String>) -> Self {
+        self.column_deprecations
+            .insert(field.to_string(), reason.into());
+        self
+    }
+
     /// Deprecate a field or relationship (gqlize `deprecations.fields`).
     pub fn field_deprecated(mut self, field: &str, reason: impl Into<String>) -> Self {
         self.deprecations.insert(field.to_string(), reason.into());
@@ -779,6 +822,7 @@ where
                     auto_increment: is_pk && auto_increment,
                     ddl_not_null: !def.is_null(),
                     unique: def.is_unique(),
+                    deprecated: self.column_deprecations.get(&name).cloned(),
                 },
             );
         }

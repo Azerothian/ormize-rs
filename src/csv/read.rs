@@ -41,19 +41,36 @@ fn unreadable() -> CsvError {
 /// ormize `csvChunks` over what a JSON variable can hold: CSV text, a list of
 /// text chunks, or a carrier object (`{stream}` / `{promise}`, followed a few
 /// levels deep).
-fn chunks(upload: &Value) -> Result<Vec<&str>, CsvError> {
+/// An upload's bytes, in chunks: text (a string or list of strings), or
+/// bytes that are not UTF-8 as `{"$base64": "..."}`, under graphql-upload's
+/// `stream` / `promise` wrappers.
+fn chunks(upload: &Value) -> Result<Vec<std::borrow::Cow<'_, [u8]>>, CsvError> {
+    use std::borrow::Cow;
+    fn chunk(v: &Value) -> Result<Cow<'_, [u8]>, CsvError> {
+        match v {
+            Value::String(s) => Ok(Cow::Borrowed(s.as_bytes())),
+            Value::Object(o) => match o.get("$base64").and_then(|b| b.as_str()) {
+                Some(b) => {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b)
+                        .map(Cow::Owned)
+                        .map_err(|_| unreadable())
+                }
+                None => Err(unreadable()),
+            },
+            _ => Err(unreadable()),
+        }
+    }
     let mut value = upload;
     for _ in 0..4 {
         match value {
-            Value::String(s) => return Ok(vec![s.as_str()]),
-            Value::Array(items) => {
-                return items
-                    .iter()
-                    .map(|i| i.as_str().ok_or_else(unreadable))
-                    .collect()
-            }
+            Value::String(_) => return Ok(vec![chunk(value)?]),
+            Value::Array(items) => return items.iter().map(chunk).collect(),
             Value::Object(o) => {
-                if let Some(s) = o.get("stream") {
+                if o.contains_key("$base64") {
+                    return Ok(vec![chunk(value)?]);
+                } else if let Some(s) = o.get("stream") {
                     value = s;
                 } else if let Some(p) = o.get("promise") {
                     value = p;
@@ -323,7 +340,7 @@ pub fn read_csv(
     check_delimiter(delimiter)?;
     let mut text = Vec::new();
     for chunk in chunks(upload)? {
-        text.extend_from_slice(chunk.as_bytes());
+        text.extend_from_slice(&chunk);
         if text.len() > limits.max_bytes {
             return Err(CsvError::new(
                 "CSV_TOO_LARGE",

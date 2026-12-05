@@ -27,6 +27,26 @@ pub struct Required {
     pub deleted: Deleted,
 }
 
+/// A relationship an eager find JOINs below its rows (a Sequelize
+/// `include`), for [`Reader::list_eager`].
+#[derive(Debug, Clone, Default)]
+pub struct EagerInclude {
+    pub rel: String,
+    /// An INNER join; else LEFT OUTER.
+    pub required: bool,
+    pub where_: Option<Value>,
+    pub deleted: Deleted,
+    pub children: Vec<EagerInclude>,
+}
+
+/// One row of an eager find's JOIN: its root row's key, and by include path
+/// (`books`, `author->books`) the joined row, if any.
+#[derive(Debug, Clone)]
+pub struct EagerRow {
+    pub root_key: Value,
+    pub rows: Vec<(String, Option<Row>)>,
+}
+
 /// A relationship a find JOINs (Sequelize `include`), for
 /// [`Reader::count_join_rows`].
 #[derive(Debug, Clone, Default)]
@@ -77,6 +97,10 @@ pub struct Reader<'a> {
     /// The read cache's `vary` for this caller. With `vary` configured, a
     /// reader without one does not use the cache.
     pub vary: Option<Value>,
+    /// Reads on a read-only RLS transaction may use the cache.
+    pub read_wrap: bool,
+    /// Who reads RLS models (part of their cache keys).
+    pub rls_identity: Option<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -85,6 +109,8 @@ impl<'a> Reader<'a> {
             registry,
             backend,
             vary: None,
+            read_wrap: false,
+            rls_identity: None,
         }
     }
 
@@ -247,9 +273,23 @@ impl<'a> Reader<'a> {
         q: &ListQuery,
     ) -> Option<(&'a crate::cache::ReadCache, std::time::Duration, String)> {
         let cache = self.registry.cache.as_deref()?;
-        if !matches!(db, Db::Conn(_)) || (cache.options.vary.is_some() && self.vary.is_none()) {
+        // inside a transaction a read may see writes nobody else can yet,
+        // except in a read-only RLS transaction (ormize's read wrap)
+        let txn_ok = matches!(db, Db::Conn(_)) || self.read_wrap;
+        if !txn_ok || (cache.options.vary.is_some() && self.vary.is_none()) {
             return None;
         }
+        // reads of RLS models key on who reads them
+        let rls = self.rls_identity.as_ref().filter(|_| {
+            crate::cache::read_tags(self.registry, &m.name, q)
+                .iter()
+                .any(|t| {
+                    self.registry
+                        .model(t)
+                        .and_then(|m| m.definition.options.rls.as_ref())
+                        .is_some_and(|r| r.enabled)
+                })
+        });
         // a window count rides on its find: it is admitted as one
         let admitted_as = if operation == "count" && q.no_count_hooks {
             "findAll"
@@ -270,6 +310,7 @@ impl<'a> Reader<'a> {
             q.no_before_find,
             q.no_count_hooks,
             self.vary,
+            rls,
         ])
         .to_string();
         Some((cache, ttl, shape))
@@ -497,6 +538,206 @@ impl<'a> Reader<'a> {
             product = product.mul(factor);
         }
         Ok(product)
+    }
+
+    /// Sequelize's eager find, as gqlize issues it: the root rows (the
+    /// query `q`, narrowed to `attributes`, with the window count) as a
+    /// subquery, every include LEFT (or INNER) JOINed with all its columns
+    /// and its `where` in the `ON`, ordered by the root's order. The rows come
+    /// back in the database's own order, which is what orders a JOINed
+    /// collection (gqlize hoists no order for it). `belongsToMany` includes
+    /// are not JOINed here.
+    pub async fn list_eager(
+        &self,
+        db: Db<'_>,
+        root: &str,
+        q: &ListQuery,
+        attributes: &[String],
+        includes: &[EagerInclude],
+    ) -> Result<Vec<EagerRow>, OrmError> {
+        let rm = self.model(root)?;
+        let ralias = Alias::new(&rm.name);
+        let condition = self.condition_deleted(
+            rm,
+            q.where_.as_ref(),
+            &q.required,
+            q.extra.as_ref(),
+            q.deleted,
+        )?;
+        let order = self.order(rm, &q.order)?;
+        let mut sub = Query::select();
+        for a in attributes {
+            let f = rm
+                .field(a)
+                .ok_or_else(|| OrmError::msg(format!("`{}` has no field `{a}`", rm.name)))?;
+            sub.column(Alias::new(&f.column));
+        }
+        match self.backend {
+            DbBackend::Sqlite => {
+                sub.expr_as(Expr::cust("COUNT(1) OVER()"), Alias::new("full_count"));
+            }
+            DbBackend::Postgres => {
+                sub.expr_as(Expr::cust("COUNT(*) OVER()"), Alias::new("full_count"));
+            }
+            _ => {}
+        }
+        sub.from(Alias::new(&rm.table));
+        if !condition.is_empty() {
+            sub.cond_where(condition);
+        }
+        for (c, desc) in &order {
+            sub.order_by(
+                Alias::new(c),
+                if *desc {
+                    sea_orm::sea_query::Order::Desc
+                } else {
+                    sea_orm::sea_query::Order::Asc
+                },
+            );
+        }
+        if let Some(l) = q.limit {
+            sub.limit(l);
+        }
+        if let Some(o) = q.offset.filter(|o| *o > 0) {
+            sub.offset(o);
+        }
+        let mut outer = Query::select();
+        outer.column((ralias.clone(), sea_orm::sea_query::Asterisk));
+        outer.from_subquery(sub, ralias.clone());
+        let mut paths: Vec<(String, &Model)> = Vec::new();
+        self.eager_joins(&mut outer, rm, &rm.name, "", includes, &mut paths)?;
+        for (c, desc) in &order {
+            outer.order_by(
+                (ralias.clone(), Alias::new(c)),
+                if *desc {
+                    sea_orm::sea_query::Order::Desc
+                } else {
+                    sea_orm::sea_query::Order::Asc
+                },
+            );
+        }
+        // values inlined (escaped), as Sequelize sends them: a bound
+        // parameter can change the plan, and the plan is the order
+        let sql = match self.backend {
+            DbBackend::Postgres => outer.to_string(sea_orm::sea_query::PostgresQueryBuilder),
+            DbBackend::MySql => outer.to_string(sea_orm::sea_query::MysqlQueryBuilder),
+            _ => outer.to_string(sea_orm::sea_query::SqliteQueryBuilder),
+        };
+        let stmt = sea_orm::Statement::from_string(self.backend, sql);
+        let results = match db {
+            Db::Conn(c) => sea_orm::ConnectionTrait::query_all_raw(c, stmt).await?,
+            Db::Txn(c) => sea_orm::ConnectionTrait::query_all_raw(c, stmt).await?,
+        };
+        let pk_col = rm
+            .field(&rm.primary_key)
+            .map(|f| f.column.clone())
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(results.len());
+        for r in &results {
+            // the key as its column holds it (INTEGER is 32-bit on Postgres
+            // and MySQL)
+            let root_key = r
+                .try_get::<i32>("", &pk_col)
+                .map(Value::from)
+                .or_else(|_| r.try_get::<i64>("", &pk_col).map(Value::from))
+                .or_else(|_| r.try_get::<u32>("", &pk_col).map(Value::from))
+                .or_else(|_| r.try_get::<u64>("", &pk_col).map(Value::from))
+                .or_else(|_| r.try_get::<String>("", &pk_col).map(Value::from))
+                .or_else(|_| {
+                    r.try_get::<sea_orm::prelude::Uuid>("", &pk_col)
+                        .map(|u| Value::from(u.to_string()))
+                })
+                .unwrap_or(Value::Null);
+            let mut rows = Vec::with_capacity(paths.len());
+            for (path, m) in &paths {
+                let prefix = format!("{}.", path.replace("->", "."));
+                let row = self
+                    .entity(m)?
+                    .decode_prefixed(r, &prefix)?
+                    .map(|row| to_fields(m, row, self.backend));
+                rows.push((path.clone(), row));
+            }
+            out.push(EagerRow { root_key, rows });
+        }
+        Ok(out)
+    }
+
+    /// The JOINs of an eager find (Sequelize's `include`), depth first, and
+    /// each include's path (`author->books`) with its model.
+    fn eager_joins<'m>(
+        &'m self,
+        select: &mut sea_orm::sea_query::SelectStatement,
+        parent: &'m Model,
+        parent_alias: &str,
+        prefix: &str,
+        includes: &[EagerInclude],
+        paths: &mut Vec<(String, &'m Model)>,
+    ) -> Result<(), OrmError> {
+        for inc in includes {
+            let assoc = parent.associations.get(&inc.rel).ok_or_else(|| {
+                OrmError::msg(format!(
+                    "`{}` has no relationship `{}`",
+                    parent.name, inc.rel
+                ))
+            })?;
+            if assoc.is_btm() {
+                continue;
+            }
+            let target = self.model(&assoc.target)?;
+            let path = if prefix.is_empty() {
+                inc.rel.clone()
+            } else {
+                format!("{prefix}->{}", inc.rel)
+            };
+            let column = |m: &Model, field: &str| -> Result<String, OrmError> {
+                m.field(field)
+                    .map(|f| f.column.clone())
+                    .ok_or_else(|| OrmError::msg(format!("`{}` has no field `{field}`", m.name)))
+            };
+            let (pfield, tfield) = match assoc.kind {
+                RelationshipKind::BelongsTo => (&assoc.foreign_key, &assoc.source_key),
+                _ => (&assoc.source_key, &assoc.foreign_key),
+            };
+            let mut on = Condition::all().add(
+                Expr::col((
+                    Alias::new(parent_alias),
+                    Alias::new(column(parent, pfield)?),
+                ))
+                .equals((Alias::new(&path), Alias::new(column(target, tfield)?))),
+            );
+            let mut cx = crate::filter::FilterCtx::new(self.backend, Some(self.registry));
+            cx.qualifier = Some(path.clone());
+            let filter = crate::filter::condition(&cx, target, inc.where_.as_ref())?;
+            if !filter.is_empty() {
+                on = on.add(filter);
+            }
+            if target.soft_deletes() {
+                if let Some(f) = target.field("deletedAt") {
+                    let d = Expr::col((Alias::new(&path), Alias::new(&f.column)));
+                    match inc.deleted {
+                        Deleted::Exclude => on = on.add(d.is_null()),
+                        Deleted::Only => on = on.add(d.is_not_null()),
+                        Deleted::Include => {}
+                    }
+                }
+            }
+            let join = if inc.required {
+                sea_orm::sea_query::JoinType::InnerJoin
+            } else {
+                sea_orm::sea_query::JoinType::LeftJoin
+            };
+            select.join_as(join, Alias::new(&target.table), Alias::new(&path), on);
+            let dotted = path.replace("->", ".");
+            for f in target.fields.values() {
+                select.expr_as(
+                    Expr::col((Alias::new(&path), Alias::new(&f.column))),
+                    Alias::new(format!("{dotted}.{}", f.column)),
+                );
+            }
+            paths.push((path.clone(), target));
+            self.eager_joins(select, target, &path, &path, &inc.children, paths)?;
+        }
+        Ok(())
     }
 
     /// The condition linking `parent`'s relationship `rel` to one parent row:

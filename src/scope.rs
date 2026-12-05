@@ -37,6 +37,16 @@ pub struct ScopeCx {
     pub txn: Option<Arc<sea_orm::DatabaseTransaction>>,
     /// The request's batched relationship reads ([`crate::read::Batches`]).
     pub batches: Arc<crate::read::Batches>,
+    /// The request's transaction holds reads only (an RLS query): its reads
+    /// see nothing uncommitted, so the read cache may serve them (ormize's
+    /// RLS read wrap).
+    pub read_wrap: bool,
+    /// [`crate::rls::runtime::RlsConfig::identity`] for the request.
+    pub rls_identity: Option<String>,
+    /// Cache tags written on the request's transaction, to invalidate again
+    /// once it commits (a read outside it may have cached the old rows under
+    /// the new generation in between).
+    pub after_commit: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// `ScopeDeniedError`.
@@ -67,6 +77,9 @@ impl ScopeCx {
             bypass: Default::default(),
             txn: None,
             batches: Default::default(),
+            read_wrap: false,
+            rls_identity: None,
+            after_commit: Default::default(),
         }
     }
 

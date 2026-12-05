@@ -290,6 +290,17 @@ impl std::fmt::Debug for RlsConfig {
 }
 
 impl RlsConfig {
+    /// The identity a request reads RLS models as (its role and settings):
+    /// part of a cached read's key, so requests that see different rows never
+    /// share an entry (ormize `rlsIdentity`).
+    pub fn identity(&self, context: &serde_json::Value) -> String {
+        let settings: Vec<(String, String)> = (self.settings)(context)
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), format!("{v:?}")))
+            .collect();
+        serde_json::json!([(self.role)(context), settings]).to_string()
+    }
+
     /// Open a transaction on `conn` with a request's settings and role
     /// applied (RFC §6.5).
     pub async fn begin(

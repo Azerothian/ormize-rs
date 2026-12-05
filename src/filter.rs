@@ -22,6 +22,9 @@ pub struct FilterCtx<'a> {
     pub registry: Option<&'a Registry>,
     /// Subquery alias counter (`_q0`, `_q1`, ...).
     pub aliases: Cell<usize>,
+    /// Qualify the model's columns with this table alias (a condition in a
+    /// JOIN's `ON`, where a bare column could name two tables).
+    pub qualifier: Option<String>,
 }
 
 impl<'a> FilterCtx<'a> {
@@ -30,6 +33,7 @@ impl<'a> FilterCtx<'a> {
             backend,
             registry,
             aliases: Cell::new(0),
+            qualifier: None,
         }
     }
 }
@@ -66,7 +70,12 @@ pub fn condition(
 ) -> Result<Condition, Error> {
     match where_ {
         None | Some(Value::Null) => Ok(Condition::all()),
-        Some(Value::Object(o)) => object(cx, model, o, &model.table),
+        Some(Value::Object(o)) => object(
+            cx,
+            model,
+            o,
+            cx.qualifier.as_deref().unwrap_or(&model.table),
+        ),
         Some(other) => Err(Error::msg(format!("bad where: {other}"))),
     }
 }
@@ -276,13 +285,19 @@ fn object(
                 };
                 let Value::Object(ops) = v else {
                     if matches!(v, Value::Null) {
-                        all = all.add(col(&meta.column).is_null());
+                        all = all.add(qcol(qualified(cx, parent_ref), &meta.column).is_null());
                         continue;
                     }
                     return Err(Error::msg(format!("bad filter for {field}")));
                 };
                 for (op, value) in ops {
-                    all = all.add(operator(cx, &meta.column, op, &typed(meta, value))?);
+                    all = all.add(operator(
+                        cx,
+                        qualified(cx, parent_ref),
+                        &meta.column,
+                        op,
+                        &typed(meta, value),
+                    )?);
                 }
             }
         }
@@ -390,8 +405,28 @@ fn list(v: &Value) -> Vec<SimpleExpr> {
     }
 }
 
-fn operator(cx: &FilterCtx, column: &str, op: &str, v: &Value) -> Result<Condition, Error> {
-    let c = || col(column);
+/// The alias the model's columns take here: [`FilterCtx::qualifier`] at
+/// the top level (not inside a quantifier's subquery).
+fn qualified<'q>(cx: &'q FilterCtx, parent_ref: &str) -> Option<&'q str> {
+    cx.qualifier.as_deref().filter(|q| *q == parent_ref)
+}
+
+/// A column, qualified when asked.
+pub fn qcol(qualifier: Option<&str>, column: &str) -> Expr {
+    match qualifier {
+        Some(q) => Expr::col((Alias::new(q), Alias::new(column))),
+        None => col(column),
+    }
+}
+
+fn operator(
+    cx: &FilterCtx,
+    qualifier: Option<&str>,
+    column: &str,
+    op: &str,
+    v: &Value,
+) -> Result<Condition, Error> {
+    let c = || qcol(qualifier, column);
     let text = || match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
