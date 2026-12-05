@@ -89,7 +89,7 @@ where
             if let Some(o) = q.offset {
                 select = select.offset(o);
             }
-            let r = SeaRef::of(db).await?;
+            let r = SeaRef::of(db.for_reads()).await?;
             let models = with_sea!(r, |c| select.all(c).await)?;
             Ok(models.iter().map(model_json::<E>).collect())
         })
@@ -103,7 +103,7 @@ where
 
     fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
         Box::pin(async move {
-            let r = SeaRef::of(db).await?;
+            let r = SeaRef::of(db.for_reads()).await?;
             Ok(with_sea!(r, |c| E::find()
                 .filter(condition)
                 .count(c)
@@ -125,7 +125,7 @@ where
                     crate::convert::to_db_value(c.def().get_column_type(), &v)?,
                 );
             }
-            let r = SeaRef::of(db).await?;
+            let r = SeaRef::of(db.for_writes()).await?;
             let model = with_sea!(r, |c| am.insert(c).await)?;
             Ok(model_json::<E>(&model))
         })
@@ -149,14 +149,14 @@ where
                     SimpleExpr::from(crate::convert::to_db_value(c.def().get_column_type(), &v)?),
                 );
             }
-            let r = SeaRef::of(db).await?;
+            let r = SeaRef::of(db.for_writes()).await?;
             Ok(with_sea!(r, |c| q.exec(c).await)?.rows_affected)
         })
     }
 
     fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
         Box::pin(async move {
-            let r = SeaRef::of(db).await?;
+            let r = SeaRef::of(db.for_writes()).await?;
             Ok(with_sea!(r, |c| E::delete_many().filter(condition).exec(c).await)?.rows_affected)
         })
     }

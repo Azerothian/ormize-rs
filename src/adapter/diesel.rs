@@ -215,6 +215,14 @@ impl<C: DieselConn> Connection for DieselPool<C> {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn for_reads(&self) -> &dyn Connection {
+        self
+    }
+
+    fn for_writes(&self) -> &dyn Connection {
+        self
+    }
 }
 
 /// An open Diesel transaction (or savepoint) on one pooled connection.
@@ -283,6 +291,14 @@ impl<C: DieselConn> Connection for DieselTxn<C> {
     }
 
     fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn for_reads(&self) -> &dyn Connection {
+        self
+    }
+
+    fn for_writes(&self) -> &dyn Connection {
         self
     }
 }

@@ -13,6 +13,9 @@
 //!   or MySQL connections. Diesel is synchronous: statements run on
 //!   `spawn_blocking` threads.
 //!
+//! - [`replicas`]: a primary with read replicas ([`replicas::ReadReplicas`]),
+//!   over connections of any adapter.
+//!
 //! Models from gqlize [`crate::Definition`]s, or described from Diesel tables
 //! ([`diesel::model`]), run through [`crate::table::TableEntity`] on any
 //! adapter.
@@ -28,6 +31,7 @@ use crate::OrmError;
 
 #[cfg(feature = "diesel")]
 pub mod diesel;
+pub mod replicas;
 #[cfg(feature = "sea-orm")]
 pub mod sea_orm;
 
@@ -147,6 +151,14 @@ pub trait Connection: Send + Sync + Any {
     /// For adapters that hand a model to their own ORM (the SeaORM entity
     /// path downcasts with it).
     fn as_any(&self) -> &dyn Any;
+
+    /// Where a read that runs outside ormize's statements goes (the SeaORM
+    /// entity path): this connection, or a read replica
+    /// ([`replicas::ReadReplicas`]).
+    fn for_reads(&self) -> &dyn Connection;
+
+    /// Where such a write goes: this connection, or the primary.
+    fn for_writes(&self) -> &dyn Connection;
 }
 
 /// An open transaction (or savepoint). Dropped without [`commit`], it rolls

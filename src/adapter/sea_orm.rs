@@ -196,6 +196,14 @@ impl Connection for SeaOrm {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn for_reads(&self) -> &dyn Connection {
+        self
+    }
+
+    fn for_writes(&self) -> &dyn Connection {
+        self
+    }
 }
 
 /// A SeaORM transaction as an ormize [`Transaction`]. SeaORM rolls it back
@@ -258,6 +266,14 @@ impl Connection for SeaOrmTxn {
     }
 
     fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn for_reads(&self) -> &dyn Connection {
+        self
+    }
+
+    fn for_writes(&self) -> &dyn Connection {
         self
     }
 }

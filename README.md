@@ -9,6 +9,10 @@ GraphQL-free model layer, over a pluggable database adapter:
   (feature `sea-orm`, default) or `adapter::diesel::connect::<C>(url)`
   (feature `diesel`, an r2d2 pool driven on `spawn_blocking`). Transactions
   nest as savepoints on both.
+- **Read replicas.** `adapter::replicas::ReadReplicas::new(primary,
+  replicas)` sends each `SELECT` outside a transaction to the next replica
+  (round robin) and everything else, transactions included, to the primary,
+  as Sequelize's `replication` option; over connections of either adapter.
 - **Models.** Rust-first SeaORM entities described as gqlize models
   (`describe::<Entity>("Name")`, `Models` builder; SeaORM adapter only),
   Diesel tables (`adapter::diesel::model::<table>("Name")`, a `Definition`),
