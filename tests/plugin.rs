@@ -1,7 +1,7 @@
 //! A mutation plugin takes over the writes of the models it claims; a
 //! request marked `direct` (the plugin's executor) writes them.
 
-#![cfg(feature = "sqlite")]
+#![cfg(all(feature = "sqlite", any(feature = "sea-orm", feature = "diesel")))]
 
 use std::sync::{Arc, Mutex};
 
@@ -54,19 +54,18 @@ impl MutationPlugin for ClaimOnly {
     }
 }
 
-async fn pool(registry: &Registry) -> ormize::adapter::Pool {
-    let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
-    let pool = ormize::adapter::sea_orm::pool(db);
-    let backend = pool.backend();
-    for m in registry.models.values() {
-        let e = m.entity.clone().unwrap();
-        let stmt = backend.build_schema(&e.0.create_table(backend));
-        pool.execute(stmt).await.unwrap();
-    }
-    pool
+mod common;
+
+/// A database file with the registry's tables, through whichever adapter is
+/// compiled in.
+async fn setup(registry: &Registry) -> (common::TempDb, ormize::adapter::Pool) {
+    let db = common::TempDb::new("plugin");
+    let pool = common::sqlite_pool(&db.0).await;
+    common::create_tables(registry, &pool).await;
+    (db, pool)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn claimed_models_go_to_the_plugin_unless_direct() {
     let defs: Vec<Definition> = serde_json::from_value(json!([
         { "name": "Note", "define": { "text": { "type": "STRING" } } },
@@ -76,7 +75,7 @@ async fn claimed_models_go_to_the_plugin_unless_direct() {
     let recorder = Arc::new(Recorder::default());
     let mut registry = Registry::new(defs).unwrap();
     registry.plugins.mutation = Some(recorder.clone());
-    let pool = pool(&registry).await;
+    let (_db, pool) = setup(&registry).await;
     let backend = pool.backend();
     let create = |text: &str| MutationArgs {
         create: vec![json!({ "text": text })],
@@ -144,7 +143,7 @@ async fn claimed_models_go_to_the_plugin_unless_direct() {
     assert_eq!(recorder.calls.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn csv_uploads_to_claimed_models_go_to_the_plugin_or_are_refused() {
     let defs: Vec<Definition> = serde_json::from_value(json!([
         { "name": "Note", "define": { "text": { "type": "STRING" } } }
@@ -160,7 +159,7 @@ async fn csv_uploads_to_claimed_models_go_to_the_plugin_or_are_refused() {
     let recorder = Arc::new(Recorder::default());
     let mut registry = Registry::new(defs.clone()).unwrap();
     registry.plugins.mutation = Some(recorder.clone());
-    let pool = pool(&registry).await;
+    let (_db, pool) = setup(&registry).await;
     let scope = ScopeCx::new(None, json!({"user": {"id": 3}}));
     let writer = Writer {
         registry: &registry,
@@ -170,19 +169,22 @@ async fn csv_uploads_to_claimed_models_go_to_the_plugin_or_are_refused() {
         scope: Some(&scope),
         args: Value::Null,
     };
+    let apply = json!({"stamp": true}).as_object().cloned();
     writer
-        .write_csv("Note", CsvOperation::Create, &rows)
+        .write_csv("Note", CsvOperation::Create, &rows, apply.as_ref())
         .await
         .unwrap();
     let calls = recorder.csv.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].rows, rows);
+    // the upload's transforms travel with it, for the executor's write_csv
+    assert_eq!(calls[0].apply, apply);
     assert_eq!(calls[0].context, json!({"user": {"id": 3}}));
 
     // a plugin that does not run CSV refuses it: nothing bypasses it
     let mut registry = Registry::new(defs).unwrap();
     registry.plugins.mutation = Some(Arc::new(ClaimOnly));
-    let pool = pool_for(&registry).await;
+    let (_db2, pool) = setup(&registry).await;
     let writer = Writer {
         registry: &registry,
         backend: pool.backend(),
@@ -192,7 +194,7 @@ async fn csv_uploads_to_claimed_models_go_to_the_plugin_or_are_refused() {
         args: Value::Null,
     };
     assert!(writer
-        .write_csv("Note", CsvOperation::Create, &rows)
+        .write_csv("Note", CsvOperation::Create, &rows, None)
         .await
         .is_err());
     let n = Reader::new(&registry, pool.backend())
@@ -200,8 +202,4 @@ async fn csv_uploads_to_claimed_models_go_to_the_plugin_or_are_refused() {
         .await
         .unwrap();
     assert_eq!(n, 0);
-}
-
-async fn pool_for(registry: &Registry) -> ormize::adapter::Pool {
-    pool(registry).await
 }

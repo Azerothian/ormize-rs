@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::adapter::BoxFut;
 use crate::csv::upload::{CsvOperation, RowArgs};
@@ -43,6 +43,9 @@ pub struct CsvCall {
     pub model: String,
     pub op: CsvOperation,
     pub rows: Vec<(usize, RowArgs)>,
+    /// The upload's transforms (`CsvRequest::apply`), for the executor to
+    /// pass back to `Writer::write_csv`.
+    pub apply: Option<Map<String, Value>>,
     pub context: Value,
 }
 

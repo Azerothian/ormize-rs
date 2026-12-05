@@ -56,7 +56,8 @@ impl KeyTranslator for RawKeys {}
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MutationArgs {
     /// The `apply` argument: instance-method transforms to run on each
-    /// created or updated row.
+    /// root created or updated row (§10.4). The only place the writer reads
+    /// transforms from for a mutation.
     pub apply: Option<Map<String, Value>>,
     pub create: Vec<Value>,
     pub update: Vec<Value>,
@@ -73,7 +74,10 @@ pub struct Writer<'a> {
     pub keys: &'a dyn KeyTranslator,
     /// The request's row-level scope (`permission.scope`), if any.
     pub scope: Option<&'a ScopeCx>,
-    /// The mutation's GraphQL arguments (handed to `before` / `after`).
+    /// The operation's arguments as the caller received them, handed to
+    /// `before` / `after` and `override.<field>.input`. Never read for
+    /// transforms: those come from [`MutationArgs::apply`] (or the `apply`
+    /// given to [`Writer::write_csv`], [`Writer::create`], [`Writer::update`]).
     pub args: Value,
 }
 
@@ -84,10 +88,11 @@ impl Writer<'_> {
     fn apply_transforms(
         &self,
         m: &Model,
+        apply: Option<&Map<String, Value>>,
         mut values: Map<String, Value>,
         row: Option<&Row>,
     ) -> Result<Map<String, Value>, OrmError> {
-        let Some(apply) = self.args.get("apply").and_then(|a| a.as_object()) else {
+        let Some(apply) = apply else {
             return Ok(values);
         };
         let mut target = match row {
@@ -340,7 +345,9 @@ impl<'a> Writer<'a> {
         let mut out = Vec::new();
         for input in &args.create {
             let txn = self.begin().await?;
-            let r = self.create(txn.connection(), model, input).await;
+            let r = self
+                .create(txn.connection(), model, input, args.apply.as_ref())
+                .await;
             match r {
                 Ok(row) => {
                     txn.commit().await?;
@@ -380,7 +387,7 @@ impl<'a> Writer<'a> {
                 let txn = self.begin().await?;
                 let db = txn.connection();
                 let r = match op {
-                    0 => self.update(db, model, entry).await,
+                    0 => self.update(db, model, entry, args.apply.as_ref()).await,
                     1 => self.delete(db, model, Some(entry)).await,
                     2 => self.restore(db, model, Some(entry)).await,
                     _ => self.select(db, model, entry).await,
@@ -414,11 +421,12 @@ impl<'a> Writer<'a> {
         model: &str,
         op: CsvOperation,
         args: &RowArgs,
+        apply: Option<&Map<String, Value>>,
     ) -> Result<Vec<Row>, OrmError> {
         let empty = Value::Object(Map::new());
         match op {
             CsvOperation::Create => Ok(self
-                .create(db, model, args.input.as_ref().unwrap_or(&empty))
+                .create(db, model, args.input.as_ref().unwrap_or(&empty), apply)
                 .await?
                 .into_iter()
                 .collect()),
@@ -427,7 +435,7 @@ impl<'a> Writer<'a> {
                     "input": args.input.clone().unwrap_or(empty.clone()),
                     "where": args.where_.clone().unwrap_or(empty),
                 });
-                self.update(db, model, &entry).await
+                self.update(db, model, &entry, apply).await
             }
             CsvOperation::Delete => {
                 self.delete(db, model, Some(args.where_.as_ref().unwrap_or(&empty)))
@@ -446,12 +454,15 @@ impl<'a> Writer<'a> {
 
     /// ormize `processCsv`'s writes: every planned row in one transaction, in
     /// file order; an update or delete row that matches nothing fails the
-    /// upload (`CSV_ROW_NO_MATCH`). Each written row then gets `after`.
+    /// upload (`CSV_ROW_NO_MATCH`). `apply` is the upload's transforms
+    /// (`CsvRequest::apply`), run on every created / updated row. Each
+    /// written row then gets `after`.
     pub async fn write_csv(
         &self,
         model: &str,
         op: CsvOperation,
         rows: &[(usize, RowArgs)],
+        apply: Option<&Map<String, Value>>,
     ) -> Result<Vec<Row>, CsvError> {
         let plain = |e: OrmError| CsvError::plain(e.message);
         let direct = self.scope.is_some_and(|s| s.direct);
@@ -466,6 +477,7 @@ impl<'a> Writer<'a> {
                 model: model.to_string(),
                 op,
                 rows: rows.to_vec(),
+                apply: apply.cloned(),
                 context: self.context(),
             };
             let out = plugin.csv(call).await.map_err(plain);
@@ -476,7 +488,10 @@ impl<'a> Writer<'a> {
         let txn = self.begin().await.map_err(plain)?;
         let mut written = Vec::new();
         for (row, args) in rows {
-            let r = match self.csv_write(txn.connection(), model, op, args).await {
+            let r = match self
+                .csv_write(txn.connection(), model, op, args, apply)
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     txn.rollback().await.ok();
@@ -517,8 +532,10 @@ impl<'a> Writer<'a> {
 
     /// ormize `processCsvImport`'s writes: the files in plan order, in one
     /// transaction, each reference token swapped for the id `ref_value`
-    /// gives the row it names just before its row is written. What each file
-    /// wrote, and every labelled row by label.
+    /// gives the row it names just before its row is written, each file with
+    /// its own `apply` (`CsvRequest::apply`). What each file returned (its
+    /// written rows through `after`, as `write_csv` returns them), and every
+    /// labelled row as written.
     pub async fn write_import(
         &self,
         files: &[ImportFile<'_>],
@@ -543,14 +560,7 @@ impl<'a> Writer<'a> {
         let mut ids: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
         for &i in &plan.order {
             let file = &files[i];
-            let writer = Writer {
-                registry: self.registry,
-                backend: self.backend,
-                conn: self.conn,
-                keys: self.keys,
-                scope: self.scope,
-                args: serde_json::json!({ "apply": file.request.apply.clone() }),
-            };
+            let apply = file.request.apply.as_ref();
             for planned in &plan.rows[i] {
                 let row = planned.row;
                 let lookup = |label: &str| ids.get(label).cloned().unwrap_or(Value::Null);
@@ -566,8 +576,8 @@ impl<'a> Writer<'a> {
                         where_: resolve(&planned.args.where_)
                             .map_err(|e| crate::csv::upload::at_row(e, row))?,
                     };
-                    let written = writer
-                        .csv_write(txn.connection(), &file.model, file.op, &args)
+                    let written = self
+                        .csv_write(txn.connection(), &file.model, file.op, &args, apply)
                         .await
                         .map_err(|e| CsvError::row_failed(row, &e))?;
                     if file.op == CsvOperation::Update && written.is_empty() {
@@ -611,18 +621,28 @@ impl<'a> Writer<'a> {
         txn.commit().await.map_err(plain)?;
         let models: Vec<&str> = files.iter().map(|f| f.model.as_str()).collect();
         self.invalidate_cache(&models).await;
-        // the same `after` a model field's CSV rows get, per model
+        // the same `after` a model field's CSV rows get, per model; what it
+        // returns is the file's result (a non-object drops the row)
         for (i, file) in files.iter().enumerate() {
             let m = self.model(&file.model).map_err(plain)?;
-            for r in &results[i] {
-                m.after(
-                    Self::csv_event(file.op),
-                    Value::Object(r.clone()),
-                    &self.args,
-                    &self.context(),
-                )
-                .map_err(plain)?;
+            if m.methods.after.is_none() {
+                continue;
             }
+            let mut out = Vec::new();
+            for r in std::mem::take(&mut results[i]) {
+                if let Value::Object(o) = m
+                    .after(
+                        Self::csv_event(file.op),
+                        Value::Object(r),
+                        &self.args,
+                        &self.context(),
+                    )
+                    .map_err(plain)?
+                {
+                    out.push(o);
+                }
+            }
+            results[i] = out;
         }
         Ok((results, refs))
     }
@@ -744,13 +764,17 @@ impl<'a> Writer<'a> {
 
     // ----- create (C) ----------------------------------------------------------
 
+    /// A root create of one input: `apply` names the transforms to run on it
+    /// (§10.4), the scope's forced values are written and the created row is
+    /// re-checked against the create scope.
     pub async fn create(
         &self,
         db: Db<'_>,
         model: &str,
         input: &Value,
+        apply: Option<&Map<String, Value>>,
     ) -> Result<Option<Row>, OrmError> {
-        let row = self.create_unchecked(db, model, input, true).await?;
+        let row = self.create_unchecked(db, model, input, apply).await?;
         if let Some(r) = &row {
             self.assert_in_scope(db, model, ScopeOperation::Create, &[r])
                 .await?;
@@ -761,12 +785,13 @@ impl<'a> Writer<'a> {
     /// A create without its scope re-check: a nested create under a parent
     /// can only satisfy a scope that follows its link once the link exists,
     /// so its caller checks after linking (ormize's create deferral).
+    /// Transforms run only on a root create (nested creates pass `None`).
     async fn create_unchecked(
         &self,
         db: Db<'_>,
         model: &str,
         input: &Value,
-        root: bool,
+        apply: Option<&Map<String, Value>>,
     ) -> Result<Option<Row>, OrmError> {
         let m = self.model(model)?;
         let mut forced = None;
@@ -802,10 +827,7 @@ impl<'a> Writer<'a> {
             }
         }
         values = self.before_map(m, Event::MutationCreate, values)?;
-        if root {
-            // `apply` is the root mutation's argument
-            values = self.apply_transforms(m, values, None)?;
-        }
+        values = self.apply_transforms(m, apply, values, None)?;
         if values.is_empty() {
             // C6: nothing to insert, no nested writes
             return Ok(None);
@@ -857,11 +879,14 @@ impl<'a> Writer<'a> {
 
     // ----- update (D) ----------------------------------------------------------
 
+    /// A root update of one `{input, where, limit}` entry; `apply` names the
+    /// transforms to run on each matched row (§10.4).
     pub async fn update(
         &self,
         db: Db<'_>,
         model: &str,
         entry: &Value,
+        apply: Option<&Map<String, Value>>,
     ) -> Result<Vec<Row>, OrmError> {
         let m = self.model(model)?;
         let input = entry
@@ -895,7 +920,7 @@ impl<'a> Writer<'a> {
         let base_values = self.process_inputs(m, &decoded)?;
         let hooked = !m.methods.hooks.is_empty();
         for row in rows.iter_mut() {
-            let values = self.apply_transforms(m, base_values.clone(), Some(row))?;
+            let values = self.apply_transforms(m, apply, base_values.clone(), Some(row))?;
             if hooked && !values.is_empty() {
                 // Sequelize `instance.update`: set, validate, `beforeUpdate` /
                 // `beforeSave` (whose changes are written too), write when a
@@ -1519,7 +1544,7 @@ impl<'a> Writer<'a> {
                 }
                 (_, other) => other,
             };
-            let created = Box::pin(self.create_unchecked(db, &assoc.target, &item, false)).await?;
+            let created = Box::pin(self.create_unchecked(db, &assoc.target, &item, None)).await?;
             match assoc.kind {
                 RelationshipKind::HasMany => {
                     if let Some(c) = &created {
@@ -1637,10 +1662,19 @@ impl<'a> Writer<'a> {
         sw: &Option<Value>,
     ) -> Result<(), OrmError> {
         if Self::singular(assoc) {
-            if v == &Value::Bool(true) {
-                self.link_one(db, m, assoc, row, None).await?;
-            }
-            return Ok(());
+            // a to-one `remove` names no row: `true` unlinks whatever is
+            // linked (belongsTo: the source's key; hasOne: the target's),
+            // `false` does nothing; a filter is a collection's form
+            return match v {
+                Value::Bool(true) => self.link_one(db, m, assoc, row, None).await,
+                Value::Bool(false) => Ok(()),
+                _ => Err(OrmError::msg(format!(
+                    "`remove` on {}.{} takes true or false: a {} relationship unlinks its one row",
+                    m.name,
+                    assoc.name,
+                    assoc.kind.as_str()
+                ))),
+            };
         }
         let t = self.model(&assoc.target)?;
         for f in as_list(v) {
@@ -1682,6 +1716,16 @@ impl<'a> Writer<'a> {
         v: &Value,
         sw: &Option<Value>,
     ) -> Result<(), OrmError> {
+        if Self::singular(assoc) {
+            // gqlize offers `add` on collections only (a to-one relationship
+            // has no `addMultiple` accessor); linking one row is `set`
+            return Err(OrmError::msg(format!(
+                "`add` is not available on {}.{}: a {} relationship takes `set` and `remove`",
+                m.name,
+                assoc.name,
+                assoc.kind.as_str()
+            )));
+        }
         for entry in as_list(v) {
             let (f, through) = Self::link_entry(assoc, &entry);
             let where_ = self.verb_where(&assoc.target, Some(&f), sw)?;

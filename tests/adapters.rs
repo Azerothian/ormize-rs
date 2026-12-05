@@ -609,7 +609,7 @@ mod sea_orm_entities {
             conn: txn.connection(),
             ..writer
         }
-        .create(txn.connection(), "Widget", &json!({ "name": "temp" }))
+        .create(txn.connection(), "Widget", &json!({ "name": "temp" }), None)
         .await
         .expect("create in a transaction");
         txn.rollback().await.expect("rollback");

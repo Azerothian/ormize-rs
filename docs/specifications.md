@@ -1,0 +1,1463 @@
+# ormize-rs specification
+
+This document describes how ormize-rs **behaves today**: its model, its rules
+and its public API. The overview is in the [README](../README.md) and the
+working rules for contributors are in [AGENTS.md](../AGENTS.md). If this
+document and the code disagree, the code and its tests (`tests/`, and the
+unit tests under `src/`) decide.
+
+- **What it is:** a Rust port of the GraphQL-free model layer of
+  [gqlize](https://github.com/Azerothian/gqlize) ("ormize"): model
+  definitions, a resolved registry, portable filters, reads, writes and
+  relationship mutations, permissions and row scopes, Postgres row-level
+  security, hooks, CSV import and export, a read cache, and pluggable
+  database adapters.
+- **What it is not:** there is no GraphQL, HTTP or sandwich code here. Global
+  ids, cursors and the schema belong to
+  [gqlize-rs](https://github.com/Azerothian/gqlize-rs), which builds on this
+  crate; serving belongs to parton-rs. Where this document says "the
+  projection" it means such a layer.
+- **Scope:** the crate as of the `mutation-plugin` branch (from commit
+  `76664d3`, "Plugins: a mutation plugin and direct writes", with the fixes
+  that follow it), including the `plugin` module (`MutationPlugin`,
+  `ScopeCx::direct`).
+- **Toolchain:** Rust 2021, `rust-version = "1.85"`. Async code is
+  runtime-agnostic except where noted: the Diesel adapter and request
+  batching need tokio (§3.4, §8.8).
+
+## Contents
+
+1. [Core concepts](#1-core-concepts)
+2. [Crate layout and features](#2-crate-layout-and-features)
+3. [Database adapters](#3-database-adapters)
+4. [Definitions](#4-definitions)
+5. [The registry](#5-the-registry)
+6. [Values and column types](#6-values-and-column-types)
+7. [Filters](#7-filters)
+8. [Reads](#8-reads)
+9. [Writes](#9-writes)
+10. [Hooks and model code](#10-hooks-and-model-code)
+11. [Permissions](#11-permissions)
+12. [Row scopes](#12-row-scopes)
+13. [Plugins](#13-plugins)
+14. [The read cache](#14-the-read-cache)
+15. [CSV](#15-csv)
+16. [Postgres row-level security](#16-postgres-row-level-security)
+17. [Errors](#17-errors)
+18. [Concurrency and invariants](#18-concurrency-and-invariants)
+19. [Differences from TS ormize and unsupported features](#19-differences-from-ts-ormize-and-unsupported-features)
+20. [Tests and conformance](#20-tests-and-conformance)
+
+---
+
+## 1. Core concepts
+
+| Term | gqlize / ormize (TS) | ormize-rs |
+| --- | --- | --- |
+| **Definition** | `Definition` (a model file) | `ormize::Definition` (`src/definition.rs`): the same shape, as serde data. |
+| **Model** | A Sequelize model plus `getFields` / `getAssociations` | `model::Model`: a resolved model (fields, associations, primary keys, its runtime entity and its Rust method implementations). |
+| **Registry** | The set of models gqlize builds from | `model::Registry`: every model in definition order, the read cache and the plugins. |
+| **Entity** | The Sequelize model class | `entity::DynEntity`: type-erased find / count / insert / update / delete over one table. A SeaORM entity or a `table::TableEntity`. |
+| **Adapter** | Sequelize | `adapter::Connection`: runs sea-query statements. SeaORM or Diesel. |
+| **Where** | A portable `where` object | `serde_json::Value`: the same tree, compiled to a sea-query `Condition` by `filter`. |
+| **Reader** | `processSelect`, includes, counts | `read::Reader`. |
+| **Writer** | `processCreate` / `processUpdate` / `processDelete` / `processRestore` / `processSelect` | `write::Writer`. |
+| **Permission bag** | `options.permission` | `permission::Permission` (trait); `permission::RoleBased` compiles role rules into one. |
+| **Scope** | `permission.scope`, global filters, `onScopeMiss` | `scope::ScopeCx`, one per request. |
+| **Plugin** | — | `plugin::MutationPlugin`: takes over the writes of models it claims (§13). |
+
+Rows crossing the public API are JSON maps (`read::Row =
+serde_json::Map<String, Value>`) keyed by **field** name. Rows inside an
+entity are keyed by **column** name; `read::to_fields` and `read::to_columns`
+convert between the two (§8.9).
+
+---
+
+## 2. Crate layout and features
+
+### 2.1 Modules
+
+| Module | Contents |
+| --- | --- |
+| `adapter` | `Connection`, `Transaction`, `Backend`, `Stmt`; `sea_orm`, `diesel`, `replicas` (§3) |
+| `definition` | The gqlize `Definition` format (§4) |
+| `model` | `Registry`, `Model`, `FieldMeta`, `Association`, method and hook types (§5, §10) |
+| `entity` | `DynEntity`, `Find`, `EntityHandle`; SeaORM entity description (`model`, `Models`) (§5.4) |
+| `table` | `TableEntity`: a model run from its metadata (§5.5) |
+| `convert` | Column types and values ↔ gqlize types and JSON (§6) |
+| `filter` | Portable `where` → sea-query `Condition` (§7) |
+| `read` | `Reader`, `ListQuery`, eager finds, batching (§8) |
+| `write` | `Writer`, `MutationArgs`, `KeyTranslator` (§9) |
+| `permission` | `Permission`, `Gates`, `RoleBased` (§11) |
+| `scope` | `ScopeCx`, scope merging and markers (§12) |
+| `plugin` | `MutationPlugin`, `Plugins` (§13) |
+| `cache` | `ReadCache`, `CacheStore`, `MemoryCacheStore` (§14) |
+| `csv` | Reading, writing, planning uploads and imports (§15) |
+| `rls` | Policy compiler, DDL, role rules, transaction runtime (§16) |
+
+Re-exports at the crate root: `Definition`, `DefinitionError`, `Registry`,
+`OrmError`, `js_number`, and (feature `sea-orm`) `describe` (=
+`entity::model`) and `Models`.
+
+### 2.2 Cargo features
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `sea-orm` | yes | The SeaORM adapter (`adapter::sea_orm`) and SeaORM entity description (`entity::model`, `Models`). |
+| `diesel` | no | The Diesel adapter (`adapter::diesel`) over an r2d2 pool; pulls in `tokio/rt` and `bigdecimal`. |
+| `sqlite` | yes | SQLite drivers for whichever adapters are on. |
+| `postgres` | no | Postgres drivers (`sqlx-postgres` with rustls for SeaORM, `diesel/postgres`). |
+| `mysql` | no | MySQL drivers. |
+
+`adapter::diesel` refuses to compile (`compile_error!`) without at least one
+of `sqlite`, `postgres`, `mysql`. sea-query is always built with all three
+backends, so statements can be rendered for any backend whatever drivers are
+enabled. `clippy::await_holding_lock` is denied crate-wide (`Cargo.toml`
+`[lints.clippy]`).
+
+---
+
+## 3. Database adapters
+
+### 3.1 Contract
+
+ormize builds every statement with sea-query and hands it, rendered for the
+connection's backend, to an adapter. An adapter only executes: it binds
+values, runs SQL, decodes rows to the requested types and opens
+transactions.
+
+```rust
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub enum Backend { Sqlite, Postgres, MySql }
+pub struct Stmt { pub sql: String, pub values: Vec<sea_query::Value> }
+pub struct ColumnSpec { pub name: String, pub ty: sea_query::ColumnType }
+pub struct ExecResult { pub rows_affected: u64, pub last_insert_id: u64 }
+
+pub trait Connection: Send + Sync + Any {
+    fn backend(&self) -> Backend;
+    fn query<'a>(&'a self, stmt: Stmt, columns: &'a [ColumnSpec])
+        -> BoxFut<'a, Result<Vec<Vec<sea_query::Value>>, OrmError>>;
+    fn execute<'a>(&'a self, stmt: Stmt) -> BoxFut<'a, Result<ExecResult, OrmError>>;
+    fn begin<'a>(&'a self) -> BoxFut<'a, Result<Box<dyn Transaction>, OrmError>>;
+    fn in_transaction(&self) -> bool { false }
+    fn as_any(&self) -> &dyn Any;
+    fn for_reads(&self) -> &dyn Connection;
+    fn for_writes(&self) -> &dyn Connection;
+}
+pub trait Transaction: Connection {
+    fn commit(&self) -> BoxFut<'_, Result<(), OrmError>>;
+    fn rollback(&self) -> BoxFut<'_, Result<(), OrmError>>;
+    fn connection(&self) -> &dyn Connection;
+}
+pub type Db<'a> = &'a dyn Connection;
+pub type Pool = Arc<dyn Connection>;
+```
+
+Rules every adapter follows:
+
+- `query` returns one `Vec` per row, one value per requested `ColumnSpec`, in
+  order, typed as the spec says. `NULL` is that type's `None`
+  (`convert::null_of`).
+- `begin` on a pool opens a real transaction; on an open transaction it
+  opens a **savepoint**. Transactions nest to any depth.
+- A transaction dropped without `commit` rolls back. Statements after
+  `commit` / `rollback` fail with `the transaction has already finished`.
+  `rollback` after the transaction finished is a no-op.
+- `in_transaction()` is `true` only on a transaction (the read cache uses
+  it, §14).
+- `Backend::build` renders a query statement (`$n` placeholders on Postgres,
+  `?` elsewhere); `Backend::build_schema` renders DDL without values.
+  `Backend::returning()` is true except on MySQL.
+- `adapter::query_u64(db, stmt)` reads the first column of the first row as
+  a non-negative integer (0 when absent).
+
+### 3.2 Value coercion and error mapping
+
+- `adapter::coerce(ty, value)` converts a loosely decoded value (what a
+  dynamically typed driver returns) to the `ColumnType` asked for: integers
+  from bools, floats, decimals and numeric strings; booleans from `1`, `t`,
+  `true`, `TRUE`; decimals, JSON, UUIDs, date-times (via
+  `convert::parse_datetime`), dates (first 10 characters), times
+  (`%H:%M:%S%.f` or `%H:%M`) and bytes from text. JSON text that does not
+  parse becomes a JSON string.
+- `adapter::db_error(raw, db_message)` maps driver errors the way Sequelize
+  words them on SQLite: a message containing `FOREIGN KEY constraint failed`
+  becomes `SQLITE_CONSTRAINT: FOREIGN KEY constraint failed`; one containing
+  `UNIQUE constraint failed`, `NOT NULL constraint failed`, `constraint
+  failed`, `violates unique constraint` or `Duplicate entry` becomes
+  `Validation error`; anything else is the database's own message when the
+  driver exposes it, else the adapter's text. Both adapters route their
+  errors through it.
+
+### 3.3 SeaORM (`adapter::sea_orm`, feature `sea-orm`)
+
+- `pool(conn: DatabaseConnection) -> Pool` wraps a connection as `SeaOrm`.
+- Rows are decoded with `try_get` per spec type; a type the driver cannot
+  decode directly (a `DECIMAL` on SQLite, say) is read loosely (i64, i32,
+  i16, bool, Decimal, f64, f32, String, bytes, in that order) and passed
+  through `coerce`.
+- `ExecResult::last_insert_id` is `0` on Postgres (it uses `RETURNING`).
+- `SeaOrmTxn` holds the `DatabaseTransaction` in a tokio `RwLock`; SeaORM
+  rolls it back when dropped uncommitted.
+- `SeaRef::of(db)` downcasts a `Db` to the SeaORM connection or transaction
+  behind it, for models described from SeaORM entities (§5.4). On any other
+  adapter it fails with `a model described from a SeaORM entity needs the
+  SeaORM adapter`.
+
+### 3.4 Diesel (`adapter::diesel`, feature `diesel`)
+
+- `connect::<C: DieselConn>(url) -> Result<Pool, OrmError>` builds an r2d2
+  pool whose connection customizer runs `DieselConn::on_connect` (SQLite
+  turns foreign keys on, as sqlx does). `DieselPool::new(pool)` wraps a pool
+  built elsewhere (the caller then owns `on_connect`).
+- Diesel is synchronous: every statement runs on a `spawn_blocking` thread,
+  so a tokio runtime is required.
+- A `DieselTxn` keeps one pooled connection behind a `std::sync::Mutex`; the
+  lock is only taken inside the blocking closure, never across an `.await`.
+  Nested transactions are savepoints (Diesel's `TransactionManager`).
+  Dropping an uncommitted `DieselTxn` rolls it back **synchronously** in
+  `Drop`, so the savepoint is gone before the enclosing transaction runs its
+  next statement; a failing rollback is logged with `tracing::warn!`.
+- `diesel::model::<T>(name) -> Definition` (`src/adapter/diesel/describe.rs`)
+  describes a Diesel `table!` with a single-column primary key as a gqlize
+  definition: each column becomes a field named in camelCase (`item_id` →
+  `itemId`) stored in its column, typed from its Diesel SQL type, nullable
+  when `Nullable<_>` (never for the key). A single integer primary key is
+  auto-increment. `createdAt` + `updatedAt` turn timestamps on; with
+  `deletedAt` as well the model is paranoid. The table name is rendered by
+  Diesel and `freezeTableName` is set. Relationships and everything else are
+  edited on the returned `Definition`.
+
+### 3.5 Read replicas (`adapter::replicas`)
+
+`ReadReplicas::new(primary: Pool, replicas: Vec<Pool>) -> Arc<ReadReplicas>`
+is itself a `Connection`, after Sequelize's `replication` option:
+
+- `query` with a read statement goes to the next replica, round robin
+  (`AtomicUsize`); any other `query`, every `execute` and every `begin` go to
+  the primary. Everything inside a transaction therefore runs on the primary.
+- `is_read(sql)` is true when the statement starts (after whitespace,
+  case-insensitively) with `SELECT` or `WITH` and contains none of ` FOR
+  UPDATE`, ` FOR SHARE`, ` FOR NO KEY UPDATE`, ` FOR KEY SHARE`, `INSERT `,
+  `UPDATE `, `DELETE `.
+- With no replicas everything runs on the primary.
+- `for_reads()` / `for_writes()` route SeaORM entity reads and writes the
+  same way.
+- `reads()` and `writes()` count statements sent to each side.
+- Replication lag is not hidden: a read right after a write may not see it
+  unless replication is synchronous up to apply.
+- Every connection must speak the primary's backend; this is documented, not
+  checked.
+
+---
+
+## 4. Definitions
+
+`Definition` (`src/definition.rs`) is gqlize's model file as serde data
+(`camelCase` keys), so a gqlize model translates field for field and the
+conformance fixtures are read by gqlize and this crate alike.
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Model name (the projection's type name). |
+| `define` | Columns in order (`IndexMap<String, FieldDefinition>`); order is significant. |
+| `options` | `ModelOptions`: `timestamps` (default **true**), `paranoid`, `tableName`, `freezeTableName`, `rls` (§16), `filters` (global filters, §12.2). |
+| `relationships` | `Relationship { type, model, name, options }`; `type` is `belongsTo`, `hasOne`, `hasMany` or `belongsToMany`; options `foreignKey`, `sourceKey`, `targetKey`, `through`, `otherKey`. |
+| `comment`, `comments` | Descriptions (`comments.fields` wins over a field's own). |
+| `ignoreFields` | Fields left out of every generated type. |
+| `deprecated`, `deprecations` | Model and member deprecations; the `deprecations` maps win, an empty reason means none. |
+| `expose` | Class and instance methods (`query` / `mutations` targets), declarations only. |
+| `whereOperators`, `whereOperatorTypes` | Custom operator names and their input types. |
+| `override` | Per-field type / input type / description. |
+| `csv` | `false` opts out; `{maxRows, maxBytes}` overrides limits. |
+| `cache` | `false` opts out; `{ttl}` (ms) overrides the TTL. |
+
+`FieldDefinition` carries `type` (a `DataType`), `field` (the column, default
+the attribute name), `allowNull`, `defaultValue`, `primaryKey`,
+`autoIncrement`, `unique`, `description` (wins over `comment`), `comment`,
+`writable`, `deprecated`.
+
+`DataType { name, args }` serializes as `"STRING"` or as
+`["DECIMAL", 10, 2]`.
+
+Every closure-valued part of a gqlize definition (methods, hooks,
+`before` / `after`, operator implementations, override functions,
+transforms) lives on `Model::methods` instead (§10); the definition keeps
+only the declarations.
+
+`Definition::validate_filters` rejects a global filter whose `where` is
+missing or an empty object, and one that lists an operation other than
+`read`, `update`, `delete` (see §17 for the messages).
+
+---
+
+## 5. The registry
+
+### 5.1 Types
+
+```rust
+pub struct Registry {
+    pub models: IndexMap<String, Model>,
+    pub cache: Option<Arc<cache::ReadCache>>,
+    pub plugins: plugin::Plugins,
+}
+pub struct Model {
+    pub name: String, pub table: String, pub definition: Definition,
+    pub fields: IndexMap<String, FieldMeta>,
+    pub associations: IndexMap<String, Association>,
+    pub primary_key: String, pub primary_keys: Vec<String>,
+    pub entity: Option<entity::EntityHandle>,
+    pub methods: Methods,
+}
+```
+
+`FieldMeta` holds the field name, column, data type, `primary_key`,
+`allow_null` (only an explicit `allowNull: true` counts, as gqlize reads
+`attr.allowNull === true`), `auto_populated` (auto-increment, a default, or
+any `DATE` / `DATEONLY` type: optional on create), `default_value`,
+`foreign_key`, `foreign_target`, `description`, `writable`,
+`auto_increment`, `ddl_not_null` (only an explicit `allowNull: false`, or a
+timestamp), `unique`, `deprecated`.
+
+`Association` holds `name`, `kind`, `source`, `target`, `foreign_key` (on
+the source for `belongsTo`, on the target for `hasOne` / `hasMany`, the
+join column to the source for `belongsToMany`), `source_key`, and for
+`belongsToMany` `other_key`, `target_key`, `through`, `through_model`
+(the join model is registered) and `join` (a `JoinTable` when it is not).
+
+### 5.2 `Registry::new(definitions)`: resolution rules
+
+`Registry::new(Vec<Definition>) -> Result<Registry, DefinitionError>`
+rebuilds the shape Sequelize would build:
+
+1. Models are added in order. A repeated name fails (`model `X` is defined
+   twice`); `validate_filters` runs on each.
+2. **Fields.** When no field is a primary key, an `id INTEGER`
+   auto-increment primary key goes **first**. Declared fields follow in
+   order. With `timestamps`, `createdAt` and `updatedAt` are appended (a
+   timestamp also declared as a field keeps its column); with `paranoid` as
+   well, `deletedAt` is appended with `ddl_not_null = false`. `paranoid`
+   without `timestamps` adds no `deletedAt`.
+3. **Table name.** `tableName`, else the model name with `freezeTableName`,
+   else an English plural of the name (`Item` → `Items`, `Category` →
+   `Categories`, `Box` → `Boxes`).
+4. **Relationships**, per model in definition order. A target that is not
+   defined fails. Default key names follow Sequelize
+   (`sequelize_camelize`, `singularize`):
+   - `belongsTo`: foreign key `camelize(name + "_" + targetPk)` on the
+     source; key `targetKey` or the target's primary key.
+   - `hasOne`: foreign key on the target, `camelize(singular(name) + "_" +
+     sourcePk)`; `hasMany`: `camelize(singular(source) + "_" + sourcePk)`.
+     Key `sourceKey` or the source's primary key.
+   - `belongsToMany` requires `through` (else an error). Foreign key
+     `camelize(singular(source) + "_" + sourcePk)`; other key
+     `camelize(singular(target) + "_" + targetPk)` (or `singular(name)` for
+     a self-association). When `through` names a registered model the join
+     keys are added to it and, if its primary key was the auto `id`, that
+     `id` is dropped and the two join keys become its composite primary key
+     (`primary_keys` has both). Otherwise the association gets a
+     `JoinTable` with `createdAt` / `updatedAt` timestamps.
+   - An added foreign key column takes the type of the key it references
+     (`INTEGER` when unknown), is nullable, and is marked `foreign_key`. An
+     existing field of that name is only marked.
+5. `attach_tables()` gives every model without an entity, and every plain
+   join table, a `TableEntity` (§5.5).
+
+`Registry::writable_foreign_keys()` (gqlize `writableForeignKeys`) makes
+every foreign key that is not also a primary key and not `writable: false`
+client-writable. `Registry::new` does not call it; `Models` does when asked.
+
+`Registry::global_keys(model)` lists primary and foreign key fields (the
+projection mints global ids for them). `Association::join_columns` returns a
+`belongsToMany`'s join table and its two key columns.
+
+### 5.3 Entities
+
+```rust
+pub trait DynEntity: Send + Sync {
+    fn table(&self) -> &str;
+    fn find<'a>(&'a self, db: Db<'a>, q: Find) -> BoxFut<'a, Result<Vec<Map<String, Value>>, OrmError>>;
+    fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>>;
+    fn columns(&self) -> Vec<ColumnSpec>;
+    fn insert<'a>(&'a self, db: Db<'a>, values: Map<String, Value>) -> BoxFut<'a, Result<Map<String, Value>, OrmError>>;
+    fn update<'a>(&'a self, db: Db<'a>, values: Map<String, Value>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>>;
+    fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>>;
+    #[cfg(feature = "sea-orm")] fn register_schema(&self, b: sea_orm::SchemaBuilder) -> sea_orm::SchemaBuilder;
+    fn create_table(&self, backend: Backend) -> TableCreateStatement;
+}
+pub struct Find { pub condition: Condition, pub order: Vec<(String, bool)>, pub limit: Option<u64>, pub offset: Option<u64> }
+```
+
+Entity rows are keyed by column. `update` with no values does nothing and
+returns 0. `create_table` is for tests and quick starts.
+
+AGENTS.md rule: nothing outside `src/adapter/` and `src/entity/seaorm.rs`
+names a SeaORM or Diesel type.
+
+### 5.4 SeaORM entities (`entity::model`, `Models`; feature `sea-orm`)
+
+Rust-first models: `describe::<E>("Name")` returns a `ModelBuilder<E>`;
+`Models::new().model(..)...registry()` derives the registry.
+
+- Fields come from the entity's columns in declaration order, named in
+  camelCase or by `rename(column, field)`. Nullability, primary keys,
+  auto-increment, defaults and uniqueness come from the column definitions.
+  An entity without a primary key fails.
+- Relationships are declared by SeaORM relation: `belongs_to(name, rel)`
+  requires a non-owner `HasOne` relation; `has_one` / `has_many` require an
+  owner relation of that type; otherwise `relationship `S.r` is not a SeaORM
+  ... relation`. `belongs_to_many::<J>(name, to_source, to_target)` declares
+  a `belongsToMany` through junction entity `J` (through mode when `J` is
+  itself a described model). Keys must be single-column. Associations end
+  up in declaration order whatever their kind.
+- `paranoid()` requires a `deletedAt` field (from a `deleted_at` or
+  `deletedAt` column); timestamps default to on when the entity has
+  `createdAt` and `updatedAt`.
+- Builder methods cover the rest of a definition: `comment`,
+  `field_comment`, `filter`, `class_method`, `instance_method`,
+  `where_operator`, `hook`, `override_field`, `csv_off`, `csv_limits`,
+  `cache_off`, `cache_ttl`, `before`, `after`, `transform`, `method_input`,
+  `method_order_by`, `method_where`, deprecations, `ignore`, `writable`,
+  `timestamps`, `rls`.
+- `Models` options: `cache(CacheOptions)`, `mutation_plugin(Arc<dyn
+  MutationPlugin>)`, `writable_foreign_keys(bool)`, `global_hook(name, f)`.
+  A global hook is appended after every model's own hooks of that name and
+  receives the model's name.
+- At runtime these models run through the entity's own SeaORM query API
+  (`find` on `db.for_reads()`, `insert` on `db.for_writes()`), so they need
+  the SeaORM adapter (§3.3).
+
+### 5.5 `TableEntity`: models from metadata
+
+`TableEntity` (`src/table.rs`) runs a table from its column list with plain
+sea-query statements on any adapter. `TableEntity::of(model)` maps each field
+to a column (`convert::column_type`); `TableEntity::join(..)` describes a
+model-less join table (two key columns forming the primary key, typed like
+the keys they reference, plus its timestamps).
+
+- `find` orders by `table.column`; an unknown order column fails. With an
+  `OFFSET` but no `LIMIT`, SQLite and MySQL get `LIMIT i64::MAX`.
+- `count` is `SELECT COUNT(*) AS n`.
+- `insert` uses `RETURNING` where available. On MySQL it executes, then reads
+  the row back by its key: the given key value, else `last_insert_id` for an
+  auto-increment or single key; a composite key without a given value fails.
+  An insert with no values is `INSERT ... DEFAULT VALUES`.
+- `create_table` emits `IF NOT EXISTS`, `NOT NULL` for primary keys and
+  `ddl_not_null` fields, `UNIQUE` for non-key unique fields, and a composite
+  primary key index when there are several keys.
+
+---
+
+## 6. Values and column types
+
+`src/convert.rs`:
+
+- `data_type(&ColumnType) -> DataType`: the Sequelize type a column type
+  maps to (`String(n)` → `["STRING", n]`, `Integer` → `INTEGER`, `DateTime`
+  / `Timestamp` / `TimestampWithTimeZone` → `DATE`, `Date` → `DATEONLY`,
+  `Decimal(p, s)` → `["DECIMAL", p, s]`, `Json` → `JSON`, blobs → `BLOB`,
+  enums → `["ENUM", ...]`; anything else `STRING`).
+- `column_type(&DataType) -> ColumnType`: the inverse, for models without a
+  typed entity (`DATE` → `DateTime`, `DATEONLY` → `Date`, `JSON`/`JSONB` →
+  `Json`, `UUID*` → `Uuid`; unknown names → `Text`).
+- `to_db_value(ty, &Value)`: JSON to a typed sea-query value. Integers accept
+  numbers and numeric strings, booleans accept bools and integers, decimals
+  parse their text, date-times use `parse_datetime`. A value that cannot be
+  stored fails with `cannot store <v> in a <ty> column`.
+- `from_db_value(sea_query::Value) -> Value`: what Sequelize would hand
+  gqlize. Date-times become `toISOString()` text (millisecond precision,
+  `Z`), dates `YYYY-MM-DD`, times `HH:MM:SS`, decimals text with their scale,
+  floats their shortest decimal form, UUIDs text, bytes lossy UTF-8.
+- `driver_value(backend, data_type, v)`: a value as the backend's JS driver
+  returns it. SQLite: `DECIMAL` and `BIGINT` become JS numbers. MySQL:
+  `BIGINT` a number, `DECIMAL` stays text. Postgres: `BIGINT` becomes text.
+- `parse_datetime(s)` accepts what `new Date(string)` accepts in practice:
+  RFC 3339, `YYYY-MM-DD HH:MM:SS[.f] [+]zz:zz`, naive date-times (read as
+  UTC), and bare dates (midnight UTC).
+- `ormize::js_number(f64)` writes integral values (below 2^53) without a
+  fraction, as `JSON.stringify` does.
+
+---
+
+## 7. Filters
+
+`filter::condition(&FilterCtx, &Model, Option<&Value>) -> Result<Condition,
+OrmError>` compiles a portable `where` over field names into a sea-query
+condition over columns, with the Sequelize adapter's operator semantics.
+Ids in the tree are raw keys; the projection decodes global ids first
+(`write::KeyTranslator::where_` on the write side).
+
+`FilterCtx { backend, registry: Option<&Registry>, aliases: Cell<usize>,
+qualifier: Option<String> }`. The registry is needed for relationship
+quantifiers; `qualifier` qualifies top-level columns (a JOIN's `ON`).
+
+### 7.1 Keys
+
+Evaluated per key of an object, all ANDed:
+
+1. A key that is not a field is tried, in order, as: an exposed instance
+   method with `where: "column"` (its value filters that column); a custom
+   `where` operator (`Methods::where_operators`; its returned object is
+   compiled in its place, a non-object result adds nothing); `not` with an
+   object (negated); a relationship whose value is a quantifier.
+2. `and` / `or` take an array (a single object is treated as a one-element
+   array; `null` is skipped). Empty member objects are dropped. An empty
+   `or` is `0 = 1`; an empty `and` adds nothing.
+3. A field with `null` is `IS NULL`; with an object, each operator is ANDed.
+   Anything else fails (`bad filter for <field>`). An unknown key fails
+   (`unknown filter field <key>`).
+4. `None`, `null` and `{}` match everything; a non-object `where` fails
+   (`bad where: ...`).
+
+Values are typed for their column first: on an integer column a numeric
+string becomes a number and a non-numeric string is inlined as a quoted SQL
+literal (so the database reports it); on `DECIMAL` / `FLOAT` / `REAL` /
+`DOUBLE` a string is inlined as a quoted literal.
+
+### 7.2 Operators
+
+| Operator | SQL |
+| --- | --- |
+| `eq` / `ne` | `=` / `<>`; with `null`, `IS NULL` / `IS NOT NULL` |
+| `gt`, `gte`, `lt`, `lte` | comparisons |
+| `is` | `IS NULL`, `IS TRUE`, `IS FALSE`; any other value `=` |
+| `not` | `IS NOT NULL`, `IS NOT TRUE`, `IS NOT FALSE`; any other value `<>` |
+| `like`, `notLike` | `LIKE`, `NOT LIKE` |
+| `iLike`, `notILike` | `ILIKE` on Postgres, `LIKE` / `NOT LIKE` elsewhere |
+| `startsWith`, `endsWith`, `substring` | `LIKE 'v%'`, `'%v'`, `'%v%'`; `%` and `_` in `v` are **not** escaped (as gqlize) |
+| `in` | `IN (...)`; an empty list is `0 = 1` |
+| `notIn` | `NOT IN (...)`; an empty list matches everything |
+| `between`, `notBetween` | first two values; missing ones are `NULL` |
+| `contains`, `contained`, `overlap`, `adjacent`, `strictLeft`, `strictRight`, `noExtendRight`, `noExtendLeft`, `regexp`, `notRegexp`, `iRegexp`, `notIRegexp` | Postgres only (`@>`, `<@`, `&&`, `-|-`, `<<`, `>>`, `&<`, `&>`, `~`, `!~`, `~*`, `!~*`). `contains` / `contained` with an array inline `ARRAY[...]`; range operators with an array inline a range literal `'[a,b)'`. Elsewhere: `gqlize: the "<op>" operator requires the postgres dialect`. |
+
+Any other operator fails with `unknown operator `<op>``.
+
+### 7.3 Relationship quantifiers
+
+`{rel: {some|none|every: {...}}}` on a collection, `{rel: {is|isNot:
+{...}}}` on a single relationship (`parse_quantifier` requires exactly one
+key). A quantifier of the wrong kind fails (`Quantifier 'x' is not valid for
+<kind> relationship '<rel>'. Use one of: ...`). They compile to correlated
+subqueries with aliases `_q0`, `_q1`, ...:
+
+- `some` / `is`: `EXISTS (SELECT 1 FROM target _qN WHERE link AND inner)`;
+- `none` / `isNot`: `NOT EXISTS (...)`;
+- `every`: `NOT EXISTS (... AND NOT COALESCE((inner), FALSE))`; `every`
+  with an empty inner matches everything.
+- `belongsToMany` links through `target.key IN (SELECT other FROM join WHERE
+  fk = parent.key)`.
+
+Without a registry in the context, quantifiers fail (`relationship
+quantifiers need the registry`).
+
+---
+
+## 8. Reads
+
+### 8.1 `Reader`
+
+```rust
+pub struct Reader<'a> {
+    pub registry: &'a Registry,
+    pub backend: Backend,
+    pub vary: Option<Value>,          // the cache's vary for this caller
+    pub read_wrap: bool,              // reads on a read-only RLS transaction may use the cache
+    pub rls_identity: Option<String>, // who reads RLS models (part of cache keys)
+    pub queries: Option<Arc<AtomicUsize>>, // counts queries sent
+}
+```
+
+`Reader::new(registry, backend)` sets the rest to `None` / `false`. The
+reader applies no row scope or global filter of its own: a caller merges the
+scope into the `where` (`ScopeCx::where_for`, §12) before reading. The
+`Writer` does this for writes.
+
+### 8.2 `ListQuery`
+
+```rust
+pub struct ListQuery {
+    pub where_: Option<Value>,
+    pub order: Vec<(String, bool)>,     // (field, descending)
+    pub limit: Option<u64>, pub offset: Option<u64>,
+    pub required: Vec<Required>,
+    pub extra: Option<Condition>,       // already in column terms
+    pub deleted: Deleted,               // Exclude (default) | Include | Only
+    pub no_before_find: bool,
+    pub no_count_hooks: bool,
+}
+```
+
+The condition of a read (`Reader::condition_deleted`) is: the compiled
+`where`, then for a paranoid model `deletedAt IS NULL` (`Exclude`) or `IS
+NOT NULL` (`Only`), then `extra`, then one `EXISTS` per `Required`
+relationship (with its own `where`, `deleted` and nested requirements).
+
+### 8.3 Ordering
+
+`Reader::order` expands exposed-method orderings (`expand_order`: a method's
+`orderBy` function or its declared column list, in the requested direction),
+maps fields to columns (an unknown field fails), then adds the **primary
+key ascending** as a tiebreaker unless the last entry already is the
+primary key. A composite key appends every key column not already present.
+
+### 8.4 `list` and `count`
+
+- `list(db, model, q)`: when the read cache admits it (§14) the answer may
+  come from the cache; otherwise `beforeFind` (unless `no_before_find` or no
+  such hook), the query, then `afterFind`. Rows are field-keyed and
+  driver-typed (`to_fields`).
+- `count(db, model, q)`: `beforeCount` (sees `{where}`), the count,
+  `afterCount` (sees the number; a non-integer answer keeps the original),
+  unless `no_count_hooks`.
+- `beforeFind` sees `{where, limit, offset}` and what it leaves is the query.
+  `afterFind` sees the row array (an object answer becomes one row; anything
+  else none).
+- `by_pk(db, model, key)` reads with `Deleted::Include`; `by_pk_deleted`
+  takes the mode. A numeric string key for an `INTEGER` / `BIGINT` /
+  `SMALLINT` key becomes a number. `beforeFind` may narrow it; `afterFind`
+  sees the row or `null`.
+- Each query sent increments `Reader::queries` when set.
+
+### 8.5 Eager finds and join counts
+
+- `list_eager(db, root, q, attributes, includes)` issues Sequelize's eager
+  find as gqlize does: the root rows (narrowed to `attributes`, with a
+  window count column, `COUNT(1) OVER()` on SQLite and `COUNT(*) OVER()` on
+  Postgres, none on MySQL; it is not returned) as a subquery,
+  every `EagerInclude` LEFT (or, `required`, INNER) JOINed with all its
+  columns and its `where` in the `ON`, ordered by the root's order. It
+  returns one `EagerRow { root_key, rows: Vec<(path, Option<Row>)> }` per
+  join row, in database order; a LEFT JOIN miss (null key) is `None`. Paths
+  are `books`, `author->books`. `belongsToMany` includes are not joined
+  here. No hooks run and the cache is not used.
+- `count_join_rows(db, model, q, joins)` is Sequelize's `count` over JOINed
+  includes: one per join row, without `DISTINCT` (a parent with three
+  related rows counts three; a LEFT-joined parent with none counts one; an
+  INNER-joined one zero). Count hooks run as in `count`.
+
+### 8.6 Related rows
+
+- `related_condition(parent, rel, row)` gives the condition linking one
+  parent row to its relationship's targets (`target.fk = parent key`, or
+  `target.key = parent fk` for `belongsTo`, or through the join table);
+  `None` when the parent's key is null.
+- `batch_link(parent, rel)` describes loading a relationship for many
+  parents in one `IN (...)` query (`BatchLink { target_column, target_field,
+  parent_field }`); `None` for `belongsToMany`.
+- `Model::batchable_reads()` is false when the model has `beforeFind`,
+  `afterFind` or `beforeCount` hooks.
+
+### 8.7 Errors
+
+`unknown model `X``, `model `X` has no entity`, `` `M` has no field `f` ``,
+`` `M` has no relationship `r` ``, `` `M.r` has no join table ``, plus filter
+and adapter errors.
+
+### 8.8 Request batching (`Batches`)
+
+`Batches::load(shape, link, value, load)` is a per-request DataLoader:
+sibling loads with the same `shape` join one open batch (link values
+deduplicated by `BatchLink::key`, so `1` and `"1"` are one link); the first
+member yields to the tokio scheduler until a round adds no member, closes
+the batch, runs `load(values)` once, and every member gets the rows whose
+`target_field` matches its own value. A shared failure is returned to every
+member. A null link value returns no rows. `ScopeCx::batches` holds one per
+request; `ScopeCx::trace` records what relationship reads waited on.
+
+### 8.9 Row conversion
+
+`to_fields(model, column_row, backend)` produces one entry per model field
+(missing columns are `null`), each through `driver_value`.
+`to_columns(model, field_row)` keeps only known fields, renamed to columns.
+
+---
+
+## 9. Writes
+
+### 9.1 `Writer`
+
+```rust
+pub struct Writer<'a> {
+    pub registry: &'a Registry,
+    pub backend: Backend,
+    pub conn: &'a dyn Connection,
+    pub keys: &'a dyn KeyTranslator,
+    pub scope: Option<&'a ScopeCx>,
+    pub args: Value, // the caller's arguments, handed to before/after and override inputs only
+}
+pub struct MutationArgs {
+    pub apply: Option<Map<String, Value>>,
+    pub create: Vec<Value>, pub update: Vec<Value>, pub delete: Vec<Value>,
+    pub restore: Vec<Value>, pub select: Vec<Value>,
+}
+```
+
+`MutationArgs` is `Clone + PartialEq + Serialize + Deserialize`, so it can be
+shipped to a plugin's executor and back (§13). `MutationArgs::apply` is the
+only source of a mutation's transforms (§10.4); `Writer::args` is never read
+for them.
+
+`KeyTranslator` (all methods default to identity; `RawKeys` is the no-op
+implementation) translates the projection's keys at the points ormize
+decodes them: `where_(model, tree)`, `input(model, map)` (primary and
+foreign keys of an input, decoded to text as gqlize's `translateId` leaves
+them), and `normalize(model, map)` (decoded keys typed for their columns).
+
+### 9.2 `mutate`: entry order and transactions
+
+`Writer::mutate(model, &MutationArgs) -> Result<Vec<Row>, OrmError>`:
+
+1. If a mutation plugin claims `model` and the scope is not `direct`, the
+   call goes to the plugin (§13).
+2. Otherwise the entries run in a **fixed order**: every `create`, then
+   every `update`, `delete`, `restore`, `select`. Creates and updates run
+   with `args.apply`.
+3. **Each entry runs in its own transaction** — a savepoint inside
+   `ScopeCx::txn` when the request has one (an RLS request), else a
+   transaction on `conn`. On success it commits and its rows are appended;
+   on failure it rolls back and the error is returned at once. Entries that
+   committed earlier stay committed.
+4. `definition.after` runs on each committed entry's rows: a create's
+   `after` receives the entry's row list (`Event::MutationCreate`); update,
+   restore and select rows get `Event::MutationUpdate`, delete rows
+   `Event::MutationDelete`, one row at a time. An `after` returning a
+   non-object drops that row.
+5. The read cache is invalidated for the model (§14), whether the call
+   succeeded or not.
+
+### 9.3 Create
+
+`create(db, model, input, apply: Option<&Map>) -> Result<Option<Row>,
+OrmError>`:
+
+1. **Scope.** With an active scope, `Scope::Deny` → `ScopeCx::miss` (an
+   error under `ScopeMiss::Throw`), else `Ok(None)`. A `Filter`'s `set` are
+   forced values; its `where_` is what the created row is re-checked
+   against (step 9).
+2. **Inputs** (B1, `process_inputs`): fields in field order that are present
+   and writable — a primary or foreign key only with `writable: true`. Then
+   every `override_input` closure runs (given or not); a `Some` result
+   replaces the value.
+3. `keys.input`, then the forced-value check: a client value that is not
+   null and differs from a forced value is refused (`denied`, §17). The
+   comparison is JSON equality before `keys.normalize`, so a decoded id
+   (text) never equals a numeric forced key. Then `keys.normalize`, and the
+   forced values are written over the input.
+4. `definition.before` (`Event::MutationCreate`); then the `apply`
+   transforms given (§10.4). Nested creates are given none.
+5. Empty values: nothing is inserted and no nested writes run (`Ok(None)`).
+6. Timestamps: `createdAt` (unless given non-empty) and `updatedAt` are
+   stamped with the current time (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+7. Sequelize `save()`: `beforeValidate`; **not-null validation**; then
+   `afterValidate`, `beforeCreate`, `beforeSave` (hook output is filtered to
+   model fields); insert; `afterCreate`, `afterSave`.
+8. Nested relationship verbs from the raw input (§9.6).
+9. At the root, the scope re-check (`assert_in_scope`, §12.4) on the created
+   row. Since a `RoleBased` create scope carries its forced values as a
+   `where_` too (§11.2), a `before` hook, transform or model hook that moves
+   a forced value fails the create with `escape`.
+
+Not-null validation (C7) checks every `ddl_not_null`, non-auto-increment
+field except managed timestamps: an explicit `null` violates; a missing
+field violates on create unless `auto_populated`. All violations are joined
+with `",\n"`: `notNull Violation: <Model>.<field> cannot be null`.
+
+### 9.4 Update
+
+`update(db, model, entry, apply: Option<&Map>)` with `entry = {input,
+where, limit}`:
+
+1. `keys.input`, `keys.normalize`, `definition.before`
+   (`Event::MutationUpdate`) on the input; `keys.where_` on the where.
+2. The scoped where (`ScopeCx::write_where` for `Update`, §12.3); a denied
+   scope returns no rows (after `miss`).
+3. The matching rows are read (`Reader::list`, honouring `limit`).
+4. Per row: `process_inputs`, then the `apply` transforms given, with the
+   live row.
+   - With any model hook registered and non-empty values (Sequelize
+     `instance.update`): `beforeValidate`, not-null validation on the changed
+     fields, `afterValidate`, `beforeUpdate`, `beforeSave` (their changes are
+     written too), write the changed fields if any, `afterUpdate`,
+     `afterSave`.
+   - Otherwise (D5) only fields whose value differs are written (numbers
+     compare numerically; a number and a numeric string compare equal), after
+     not-null validation.
+   - A write sets `updatedAt` and re-reads it from the database.
+5. Nested verbs per row, then the scope re-check on every row.
+
+### 9.5 Delete, restore, select
+
+- `delete(db, model, where)`: scoped where for `Delete`; per matched row,
+  `definition.before` (`Event::MutationDelete`, may only veto: its result is
+  not used) and `beforeDestroy` (likewise only vetoes); a paranoid model sets
+  `deletedAt` (and the returned `updatedAt`) to now, otherwise the row is
+  deleted by key; `afterDestroy` may reshape the returned row. Returns the
+  deleted rows.
+- `restore(db, model, where)`: only for a paranoid model (else `restore is
+  not available for <M>: the model does not soft delete`). Scoped where for
+  `Update`, reads with `Deleted::Only`; per row `before`
+  (`Event::MutationUpdate`, veto), `beforeRestore` (veto), `deletedAt =
+  NULL`, `afterRestore`; then the scope re-check.
+- `select(db, model, entry)`: scoped where for `Update`, reads with `limit`,
+  then runs `entry.input`'s nested verbs on each row. It writes nothing
+  itself.
+
+### 9.6 Relationship verbs (F)
+
+`relationships(db, model, row, input)` visits associations in registration
+order and, per association, the verbs in this fixed order: `create`,
+`update`, `delete`, `remove`, `add`, `set`, `restore`, `select`. `create`,
+`update`, `delete` and `add` run when truthy; the others when present and not
+null. A verb's value may be one entry or a list.
+
+Before a verb runs, its target scope is resolved (`verb_scope`): `create` is
+a create; `delete` a delete; every other verb an update. A denied scope skips
+the verb (after `miss`); for non-create verbs the target's read scope is
+merged in. A verb's filter is the client's (through `keys.where_`) merged
+with that scope.
+
+| Verb | Behaviour |
+| --- | --- |
+| `create` | Target `before` on the raw entry, then a create **without** the root scope re-check; link it (hasMany: set its foreign key; belongsToMany: add a join row; belongsTo / hasOne: `link_one`); then re-read it and run the create scope re-check now that the link exists (ormize's create deferral). |
+| `update` | Per entry `{where, input}`: the related rows matching `where`; the input goes through the target's `before` and `process_inputs` but **not** through `KeyTranslator` (F3); changed fields written; nested verbs recurse with the entry's input. |
+| `delete` | Per filter: if any related row matches, nested verbs run on them with the **parent's** input, then a root `delete` of every target row matching the filter (F4; the root delete applies its own delete scope). |
+| `remove` | belongsTo / hasOne: `true` unlinks (belongsTo: the source's foreign key is nulled; hasOne: the target's), `false` does nothing, anything else fails (`` `remove` on <M>.<r> takes true or false: a <kind> relationship unlinks its one row ``). hasMany: matching rows that point at this parent get a null foreign key. belongsToMany: their join rows are deleted. |
+| `add` | Collections only. Matching target rows are linked (hasMany: foreign key set; belongsToMany: join rows added, `through` values written on new or existing join rows); then the link scope check. On a belongsTo / hasOne it fails (`` `add` is not available on <M>.<r>: a <kind> relationship takes `set` and `remove` ``), rolling the entry back; gqlize offers `add` on collections only. |
+| `set` | belongsTo / hasOne: link the first match (or unlink). hasMany: unlink current rows not in the set, link new ones. belongsToMany: without `through`, drop links not kept and add the rest; with any `through`, clear every link then add entry by entry. Then the link scope check. |
+| `restore` | Related rows (deleted included) matching the filter with a truthy `deletedAt` get `deletedAt = NULL`. No hooks. |
+| `select` | Per entry `{where, input}`: nested verbs recurse on the matching related rows. |
+
+In through mode a `belongsToMany` link entry may be `{where, through}`.
+The link scope check (`assert_link`) re-checks the update scope of whatever
+row's key moved: the parent for `belongsTo`, else the targets. Adding join
+rows is treated as the source's write; no target scope is re-checked.
+
+### 9.7 CSV writes
+
+- `write_csv(model, op, rows: &[(usize, RowArgs)], apply: Option<&Map>) ->
+  Result<Vec<Row>, CsvError>` (ormize `processCsv`'s writes): `apply` is the
+  upload's transforms (`CsvRequest::apply`). Plugin hand-off first (§13);
+  otherwise every planned row is written **in one transaction**, in file
+  order (create → `create`, update → `update` with `{input, where}`, delete →
+  `delete` with `where`), creates and updates with `apply`. A row error rolls back with `CSV_ROW_FAILED`; an
+  update or delete row matching nothing rolls back with `CSV_ROW_NO_MATCH`
+  (`Row N: no <M> matched its key columns`). After commit the cache is
+  invalidated and each written row gets `after`.
+- `write_import(files, plan, ref_value)` (ormize `processCsvImport`'s
+  writes): refused if any file's model is claimed by a mutation plugin (and
+  the scope is not `direct`). Otherwise the files are written in plan order
+  in one transaction, each with its own `request.apply`; each row's
+  reference tokens are resolved to the id `ref_value(model, row)` gives the
+  labelled row; a label that would name other than exactly one row fails
+  (`CSV_ROW_INVALID`); errors carry the file name. After commit the cache is
+  invalidated and each written row gets its model's `after`. Returns each
+  file's rows as `after` returned them (a non-object drops the row), as
+  `write_csv` does, and every labelled row as written. `before` / `after`
+  see the writer's `args`.
+
+---
+
+## 10. Hooks and model code
+
+All closures live in `Model::methods: Methods`.
+
+### 10.1 Model hooks
+
+`Methods::hooks: IndexMap<String, Vec<ModelHookFn>>` with
+`ModelHookFn = Arc<dyn Fn(&mut Value) -> Result<(), OrmError>>`. Hooks of a
+name run in order (`Model::run_hooks`); an error fails the operation. Names
+the engine fires:
+
+| Operation | Hooks, in order |
+| --- | --- |
+| find (`list`, `by_pk`) | `beforeFind` (query), `afterFind` (rows / row) |
+| count | `beforeCount` (`{where}`), `afterCount` (number) |
+| create | `beforeValidate`, `afterValidate`, `beforeCreate`, `beforeSave`, `afterCreate`, `afterSave` |
+| update (root, hooked path) | `beforeValidate`, `afterValidate`, `beforeUpdate`, `beforeSave`, `afterUpdate`, `afterSave` |
+| delete | `beforeDestroy` (veto only), `afterDestroy` |
+| restore | `beforeRestore` (veto only), `afterRestore` |
+
+Nested relationship writes (other than nested `create`, which runs the full
+create path, and nested `delete`, which runs a root delete) do not fire model
+hooks. Global hooks (`Models::global_hook`) are appended per model and
+receive the model name.
+
+### 10.2 `before` / `after`
+
+`Methods::before` / `Methods::after` are gqlize's `definition.before` /
+`definition.after` (`HookFn = Arc<dyn Fn(HookCall) -> Result<Value,
+OrmError>>`; `HookCall { event, value, args, context }`; `Event` is `Query =
+1`, `MutationCreate`, `MutationUpdate`, `MutationDelete`, `Output`).
+`Model::after` takes the hook's `override` key when it is set and not null
+(gqlize `processAfter`).
+
+### 10.3 Methods, operators, overrides
+
+- `class` / `instance`: `MethodFn` implementations of exposed methods,
+  called with a `MethodCall { model, method, args, context, row, conn,
+  registry }` (`MethodCall::reader()` gives a reader). `method_fn` wraps an
+  async closure. The projection calls them; the engine does not.
+- `where_operators`: value → portable `where` (§7.1).
+- `order_by`: an exposed method's sort function (§8.3).
+- `override_output` / `override_input`: `override.<field>.output` /
+  `.input`. The writer runs `override_input` (§9.3); `override_output` is the
+  projection's.
+- `inputs`: an exposed method's `input`, reshaping a root list's
+  `{where, limit, offset}` (the projection's).
+
+### 10.4 Transforms
+
+`Methods::transforms` are instance-method transforms (gqlize
+`expose.instanceMethods.mutations`, offered as `apply`). The transforms to
+run are an object of transform name → arguments, passed explicitly:
+`MutationArgs::apply` for `mutate`, the `apply` argument of `write_csv`,
+`create` and `update`, and each file's `CsvRequest::apply` for
+`write_import`. `Writer::args` is never read for them. `null` and `false`
+skip a transform, `true` means `{}`. A name without an implementation
+fails (`ormize: instance-method transform "<M>.<name>" is exposed but the
+model declares no such instance method.`). On a create the transforms see and
+write the values; on an update they see the live row and what they write
+joins the values. Transforms run only on root creates and updates (never
+on nested relationship writes).
+
+---
+
+## 11. Permissions
+
+### 11.1 The bag
+
+`permission::Permission` is gqlize's `options.permission`. Every method
+defaults to allow / unscoped:
+
+- **Build-time gates** (the projection decides which schema elements
+  exist): `model`, `query`, `mutation`, `mutation_create`, `mutation_update`,
+  `mutation_delete`, `mutation_restore`, `query_deleted`, `mutation_csv`,
+  `query_csv`, `query_extension`, `mutation_extension`, `field`,
+  `relationship`, `query_class_methods`, `mutation_class_methods`,
+  `query_instance_methods`, `mutation_instance_methods`,
+  `mutation_create_input`, `mutation_update_input`.
+- **Resolution time:** `scope(model, ScopeOperation, &Context) -> Scope` and
+  `has_scope()`. `Scope` is `Unscoped` (default), `Deny`, or `Filter {
+  where_, set }` (`set`: values forced onto a created row).
+
+`Gates(Option<&dyn Permission>)` wraps an optional bag with utilize's gate
+helpers; without a bag everything is allowed. `Gates::field` always allows
+`id`; `field_exposed` also honours `ignoreFields`.
+
+### 11.2 `RoleBased`
+
+`RoleBased::new(role, rules, RoleBasedOptions)` compiles gqlize's
+`createRoleBasedPermissions`. Options: `default_deny` (default **true**),
+`defaults` (deep-merged *under* the role's rules with npm `deepmerge`
+semantics: objects merge, arrays concatenate), `principal` (default: the
+first object among `context.user`, `context.principal`, `context.req.user`,
+`context.request.user`). `RoleBasedOptions::from_json` reads
+`{defaultDeny, defaults}`. An unknown role compiles to no rules. Keys nothing
+reads are logged with `tracing::warn!`.
+
+Gate decisions: each gate has a key chain (for example `mutationCreateInput`
+falls back to `field`; `queryExtension` to `extensions`). The first key
+present that decides (`"allow"` / `"deny"` at the top, under the model, or
+under the model's member) wins; nothing deciding means `!default_deny`.
+
+Scope leaves (`rules.scope`): `"deny"`, `"none"` / `"allow"` (unscoped), or
+per model a leaf or an operation map (`read`, `write`, `create`, `update`,
+`delete`; the most specific key wins, `write` covers non-read operations, a
+map without the asked key is unscoped). Without a principal, any leaf other
+than `none` / `allow` denies. Leaves:
+
+| Leaf | Result |
+| --- | --- |
+| `{own: field \| {field, from}}` | `field = principal[from ?? "id"]`; on create the value is also forced (`set`), the `where` staying as what the created row is re-checked against; a missing principal value denies |
+| `{tenant: ...}` | as `own`, `from` defaulting to `tenantId` |
+| `{group: ...}` | `field IN principal[from ?? "groupIds"]`; missing or empty denies |
+| `{any: [...]}` | denying branches dropped; none left denies; an unscoped branch makes it unscoped; otherwise the `where`s ORed. On a create the `set` of the **first** live branch that forces values is forced (rule order), and the created row must satisfy the OR (§12.4), so a scoped `any` never creates unscoped. A client value that disagrees with the forced one is refused even when another branch would allow it. |
+| `{all: [...]}` | any deny denies; `where`s ANDed, `set`s merged |
+| `{not: leaf}` | the inner leaf (compiled as `read` on create) negated; deny stays deny |
+| `{via: "a.b", match: {...}}` | a `__via` marker (§12.5); `$principal.<key>` values read the principal (missing denies) |
+
+---
+
+## 12. Row scopes
+
+### 12.1 `ScopeCx`
+
+One per request (`src/scope.rs`):
+
+| Field | Meaning |
+| --- | --- |
+| `permission`, `context` | The bag and the request context |
+| `on_miss` | `ScopeMiss::Silent` (default) or `Throw` |
+| `filters` | Set by the host when some model declares global filters |
+| `bypass` | Global filters lifted for this request (ormize `withoutFilters`) |
+| `txn` | The request's transaction when Postgres RLS applies; writes open savepoints in it |
+| `batches` | The request's `Batches` (§8.8) |
+| `read_wrap` | The request's transaction only reads, so the cache may serve it |
+| `rls_identity` | `RlsConfig::identity` for the request |
+| `after_commit` | Cache tags written on `txn`, to invalidate again once it commits |
+| `queries`, `trace` | Query counting and relationship-read tracing |
+| `direct` | This request executes a write a plugin handed off (§13) |
+
+`ScopeCx::new(permission, context)` sets everything else to defaults.
+`active()` is true when `filters` is set or the bag `has_scope()`.
+
+### 12.2 Global filters
+
+`global_filters(registry, model, op)` (ormize `resolveGlobalFilters`): none
+when `filters` is off or for a create; otherwise every filter of the model
+not in `bypass` whose `operations` include `op` (no list means all three),
+merged with `merge_where`.
+
+### 12.3 Resolution and merging
+
+- `resolve(registry, model, op)`: the bag's scope, with `__via` markers
+  resolved (§12.5); no bag is `Unscoped`.
+- `where_for(registry, model, op) -> Result<Result<Option<Value>, ()>,
+  OrmError>`: `Err(())` when denied; otherwise global filters merged with the
+  scope's `where`.
+- `write_where(registry, model, op, user)` (`scopedWriteWhere`): `user AND
+  read-scope AND op-scope`, or `None` when either scope denies.
+- `merge_where(user, scope)`: `{and: [user, scope]}`, either side optional;
+  scope logical keys are lower-cased.
+- `miss(model, op)`: an error (`denied`) only for a non-read operation under
+  `ScopeMiss::Throw`; otherwise the denied write silently matches nothing.
+
+### 12.4 Re-checks after a write
+
+`assert_in_scope` (ormize `assertRowsInScope`) re-counts the written rows
+(by primary key) under the read scope (not for creates) and the operation's
+scope (for a create, the scope's `where_`, which for `RoleBased` includes
+its forced values). If fewer rows are found than were written, or either scope now
+denies, the write fails with `escape` and its entry rolls back. On a create,
+quantifiers over the created rows' own model exclude those rows
+(`exclude_rows`, ormize `excludeRowsFromQuantifiers`).
+
+### 12.5 `__via` markers
+
+`resolve_via` turns `{__via: {path: [rel, ...], match: {...}}}` into nested
+`some` (collections) / `is` (single) quantifiers along the association path;
+an unknown relationship fails (`via path: relationship 'r' does not exist on
+model 'M'.`). Quantifiers already present are resolved against their target.
+
+---
+
+## 13. Plugins
+
+`src/plugin.rs`. A host registers plugins on the registry
+(`Registry::plugins`, or `Models::mutation_plugin`); every engine over the
+registry (gqlize, temporalize) honours them.
+
+```rust
+pub struct MutationCall { pub model: String, pub args: MutationArgs, pub context: Value }
+pub struct CsvCall { pub model: String, pub op: CsvOperation, pub rows: Vec<(usize, RowArgs)>, pub apply: Option<Map<String, Value>>, pub context: Value }
+pub trait MutationPlugin: Send + Sync {
+    fn claims(&self, model: &str) -> bool;
+    fn mutate(&self, call: MutationCall) -> BoxFut<'static, Result<Vec<Row>, OrmError>>;
+    fn csv(&self, call: CsvCall) -> BoxFut<'static, Result<Vec<Row>, OrmError>>; // default: refuse
+}
+#[derive(Clone, Default)] pub struct Plugins { pub mutation: Option<Arc<dyn MutationPlugin>> }
+```
+
+Rules:
+
+- **Claiming.** When `plugins.mutation` is set, `claims(model)` is true and
+  the writer's `ScopeCx::direct` is false (or there is no scope),
+  `Writer::mutate` builds a `MutationCall` (the arguments unchanged, the
+  scope's context or `null`) and returns the plugin's answer: no
+  transaction, no scope check, no `before` / `after`, no write here. The
+  cache is invalidated for the model afterwards.
+- **Direct writes.** The plugin's executor runs the same `Writer` with
+  `ScopeCx::direct = true`; its writes go to the database instead of back to
+  the plugin. This is the only way a claimed model is written by ormize.
+- **CSV uploads.** `Writer::write_csv` on a claimed model calls
+  `MutationPlugin::csv` with the planned rows. The default implementation
+  refuses (`CSV uploads to <M> are not supported: its writes run
+  elsewhere`), so a claimed model's writes never bypass the plugin. The
+  executor is expected to run `Writer::write_csv` with `direct` set and
+  `call.apply` as its `apply` (it writes in one transaction and reports a
+  row matching nothing). A `MutationCall` carries its transforms in
+  `args.apply`.
+- **Multi-file imports** touching a claimed model are refused (`a CSV import
+  into <M> is not supported: its writes run elsewhere`): their cross-file
+  references cannot be handed off.
+- Only `mutate`, `write_csv` and `write_import` consult the plugin. The
+  lower-level `create`, `update`, `delete`, `restore`, `select` and
+  `relationships` do not, and nested relationship verbs inside an unclaimed
+  model's mutation write claimed target models directly.
+- Permissions are the other plugin-shaped interface: `Permission` is what a
+  host implements, whether a role bag or an external authorization service.
+
+---
+
+## 14. The read cache
+
+`src/cache.rs` (ormize `read-cache`, gqlize `options.cache`); off unless
+`Registry::cache` is set.
+
+### 14.1 Store and options
+
+```rust
+pub trait CacheStore: Send + Sync {
+    fn versions<'a>(&'a self, tags: &'a [String]) -> StoreFuture<'a, Vec<u64>>;
+    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>>;
+    fn set<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> StoreFuture<'a, ()>;
+    fn invalidate<'a>(&'a self, tags: &'a [String]) -> StoreFuture<'a, ()>;
+    fn clear(&self) -> StoreFuture<'_, ()>;
+}
+```
+
+`MemoryCacheStore::new(max_entries)` (default 1000, minimum 1) is an
+in-process LRU with per-entry expiry. `CacheOptions::new(store)` defaults:
+`ttl` 60 s, `max_entry_size` 1 MiB (0 = unlimited; larger results are
+returned but not stored), `exclude` (model names), `exclude_if` (predicate
+on `CacheRequest { model, operation }`), `hooks: HookPolicy::Bypass`,
+`dedupe: true`, `vary: None`.
+
+### 14.2 Invalidation by generation
+
+Each tag (a model name, or `join:<table>` for a model-less join table) has a
+counter in the store. An entry's key is the SHA-256 of the read's shape plus
+the counters of every tag it depends on; a write bumps counters, so old
+entries are never looked up again and age out. A host writing behind the
+model layer calls `ReadCache::invalidate` or `clear`.
+
+- `read_tags(registry, model, q)`: the model, every model its `where`
+  relationship filters and required relationships reach (with join tables
+  and through models), and, when `extra` is set, every plain join table. A
+  `where` key it cannot account for tags **everything**.
+- `write_tags(registry, model)`: the model and, transitively, every target
+  and registered through model its associations reach, plus their join
+  tables. `Writer::invalidate_cache` bumps these after every `mutate`,
+  `write_csv` and `write_import`, and records them in
+  `ScopeCx::after_commit` when the write ran on the request's transaction.
+
+### 14.3 Admission
+
+A `list` / `count` uses the cache only when all hold:
+
+- the connection is not in a transaction, or `Reader::read_wrap` is set;
+- `vary` is not configured, or the reader has a `vary`;
+- `ReadCache::admits`: the definition's `cache` is not `false`, the model is
+  not excluded, `exclude_if` does not exclude it, and (under `Bypass`) it has
+  no find hooks (`beforeFind` / `afterFind`; for counts `beforeCount` /
+  `afterCount`). A count with `no_count_hooks` is admitted as a find. The TTL
+  is the definition's `cache.ttl` (ms) or the instance TTL.
+
+The shape covers the operation, model, `where`, order, limit, offset,
+required, extra, deleted, hook flags, `vary`, and the RLS identity when any
+tagged model has RLS enabled.
+
+### 14.4 Behaviour
+
+- With `dedupe`, concurrent identical misses share one fetch (a
+  `tokio::sync::OnceCell` per key); each caller decodes its own copy. A
+  failed or unencodable shared fetch makes the others fetch for themselves.
+- A failing store never fails a read: errors are logged (`tracing::warn!`)
+  and the read is a miss; failed stores and invalidations are logged too.
+
+---
+
+## 15. CSV
+
+`src/csv/` (ormize `src/csv`, `engine/csv.ts`, `engine/csv-import.ts`).
+
+### 15.1 Limits and writing
+
+- `CsvLimits { max_rows: 1000, max_bytes: 5 MiB, max_files: 10 }` by
+  default. `resolve_limits(instance, definition)`: no instance limits means
+  no CSV; a definition `false` opts out; an object overrides `maxRows` /
+  `maxBytes`.
+- `write_csv(columns, rows, delimiter, header)`: RFC 4180 quoting (a cell
+  containing the delimiter, a quote, CR/LF, or leading/trailing whitespace
+  is quoted), CRLF line ends, `\N` for NULL, an empty cell for an absent
+  value, numbers as JS `String(n)`. The delimiter must be one character other
+  than a quote or line break (`CSV_UNSUPPORTED`).
+
+### 15.2 Reading
+
+`read_csv(upload, limits, delimiter) -> Result<CsvTable, CsvError>` follows
+csv-parse as ormize configures it (BOM, one-character delimiter, empty lines
+skipped, record delimiter discovered from the first line end), down to its
+messages. The upload is a JSON value: text, a list of text chunks, or bytes
+as `{"$base64": ...}`, possibly under graphql-upload `stream` / `promise`
+wrappers. Rules: a byte count past `max_bytes` → `CSV_TOO_LARGE`; more than
+`max_rows` records → `CSV_TOO_MANY_ROWS`; header names are trimmed, and a
+blank or repeated header → `CSV_HEADER`; no header → `CSV_HEADER`; parse
+failures → `CSV_PARSE` (or a plain error for csv-parse codes without the
+`CSV_` prefix). Cells: empty cells are omitted; `\N` is NULL.
+
+### 15.3 Headers and cells
+
+`header::parse_header` reads a header as a path (`owner.create.name`,
+`tags.add[1].label`, `where.rank[gte]`); `?` may stand in for `.`; a trailing
+`[op]` / `[Op.op]` names an operator. `@ref` is the import label column and
+`….@ref` a reference column; `where.` prefixes a match column. Cell readers
+`csv_number`, `csv_boolean`, `csv_json`, `csv_list` (JSON array or `a|b|c`)
+are for the surface that types cells.
+
+### 15.4 Planning an upload
+
+`plan(model, limits, primary_keys, op, request) -> Vec<(usize, RowArgs)>`
+reads the file, splits columns, checks them, and converts every row before
+any write:
+
+- `CsvOperation` is `Create`, `Update` or `Delete` (restore and select are
+  JSON-only).
+- `columns_for`: a create takes every column as input and refuses `where.`
+  columns. Update / delete keys are the requested keys plus `where.` columns,
+  or the primary keys; a key column missing from the header, a model without
+  a primary key, a delete with non-key columns, and an update with no input
+  column and no `apply` transform are `CSV_HEADER` errors.
+- The surface (`CsvRows`) refuses columns (`check_columns`) and converts each
+  row's cells to `RowArgs { input, where_ }` (`to_args`).
+- `plan_row`: an empty key cell, or an update / delete whose keys produced
+  no filter, is `CSV_ROW_INVALID`.
+
+### 15.5 Multi-file imports
+
+`plan_import(files, max_files, limits, primary_keys) -> ImportPlan`:
+
+- Refused when CSV is off (`max_files: None`), with no files, or with more
+  than `max_files` (`CSV_TOO_MANY_FILES`). File names must be unique. Each
+  file must create or update.
+- Labels (`@ref` cells) are unique across the import. A reference names an
+  existing label, of the model `CsvRows::ref_target` expects, and within one
+  file only an earlier row.
+- Files are ordered so referenced files come first, otherwise in the given
+  order; a cycle is `CSV_HEADER`.
+- References become tokens `\0csv-ref:<uuid>:<label>` (joined with `|` for
+  several). `resolve_tokens` swaps each token for the id at write time; a
+  field holding more than one token is `CSV_ROW_INVALID`.
+
+The writes are `Writer::write_csv` / `write_import` (§9.7).
+
+---
+
+## 16. Postgres row-level security
+
+`src/rls/` ports gqlize's RLS (RFC `docs/rfc-row-security.md` §6). Output is
+meant to be byte-identical to gqlize's; `tests/rls.rs` checks it (§20).
+
+### 16.1 Declarations
+
+`ModelOptions::rls: Option<RlsOptions { enabled, force (default true),
+policies: IndexMap<String, RlsPolicyDeclaration> }>`. A declaration has `as`
+(`permissive` default / `restrictive`), `for` (`all` default, `select`,
+`insert`, `update`, `delete`), `to` (one role or several; `PUBLIC` by
+default), `using`, `withCheck`. Builders: `RlsOptions::enabled()`,
+`.policy(key, decl)`, `.no_force()`; `RlsPolicyDeclaration::new(cmd)`,
+`.restrictive()`, `.to(..)`, `.using(..)`, `.with_check(..)`.
+
+Markers inside policy `where`s:
+
+- `rls::setting(name, type)`: name must match `[a-z_][a-z0-9_.]*`, type one
+  of `text`, `uuid`, `integer`, `int`, `bigint`, `boolean` or their `[]`
+  forms; compiles to `(SELECT nullif(current_setting('<name>', true),
+  '')::<type>)` (array types split with `string_to_array(…, ',')`).
+- `rls::sql(text)`: a raw SQL fragment emitted verbatim.
+
+### 16.2 Policy compiler
+
+`PolicyCompiler::new(registry, schema)`; `compile_expression(model, expr)`
+turns a `using` / `withCheck` (a portable `where` or SQL fragment) into SQL:
+
+- `__via` markers resolve into `is` / `some` chains.
+- Logical keys are case-insensitive; `not` → `NOT (...)`, `and`/`or`
+  parenthesized. Columns are `"table"."column"`.
+- A bare value is `=`; operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`,
+  `notIn` (a list → `IN (...)`, a setting → `= ANY(...)`), `eq` with an array
+  setting (`= ANY`), `is`, `isNot`, `like`, `iLike`, `between` (needs a
+  pair). Any other operator fails, listing the supported ones.
+- Quantifiers become correlated `EXISTS` subqueries with `_rls<n>` aliases;
+  `every` with an empty inner is `TRUE`. A hop that reaches a table with RLS
+  enabled (directly or through nested hops) is compiled into a `SECURITY
+  DEFINER` hop function named `gqlize_rls_<first 16 hex of sha256(type \n
+  body)>`, called as `COALESCE(parent.col IN (SELECT * FROM fn()), FALSE)`;
+  this avoids policy recursion in Postgres.
+- `belongsToMany` quantifiers fail (`RLS policy: belongsToMany relationship
+  'r' is not supported yet.`).
+
+### 16.3 DDL
+
+- `compile_model_policies(compiler, model, table, rls)`: per policy, name
+  `<table>_<key>`, `USING` (not for `insert`), `WITH CHECK` (for `all`,
+  `insert`, `update`; defaults to `using`), the full `CREATE POLICY` text
+  and its SHA-256.
+- `generate_rls_sql(registry, RlsSqlOptions { manage_roles, function_owner,
+  schema })` (`gqlize rls:sql`) prints an idempotent script: `BEGIN`, an
+  advisory lock; optionally `CREATE ROLE ... NOLOGIN` for missing roles; a
+  check that the hop-function owner (`function_owner`, else the connection's
+  role) is a superuser or has `BYPASSRLS`; each hop function created if
+  missing (`LANGUAGE sql STABLE SECURITY DEFINER` with a pinned
+  `search_path`), its other grantees revoked, ownership moved to
+  `function_owner` when set, `EXECUTE` revoked from `PUBLIC` and granted to
+  the roles of the policies that call it; per enabled model:
+  `ENABLE` (and `FORCE`) row level security, a restrictive marker policy
+  `<table>__gqlize_rls_marker`, each policy created / left alone / altered /
+  dropped and recreated according to the hash in its `gqlize:managed:`
+  comment (a same-named policy not created by gqlize raises an exception),
+  stale managed policies dropped; finally unused `gqlize_rls_*` functions
+  dropped, then `COMMIT`.
+- `deleted_at_warnings(registry, soft_delete_flag)`: without a soft-delete
+  flag, one warning per policy on a paranoid model whose filter-vocabulary
+  expression mentions `deletedAt` (RFC §6.8).
+- `syncRowSecurity` (reconciling against a live database) is not ported;
+  running the script does the same inside Postgres.
+
+### 16.4 Role rules to policies
+
+`compile_rls_policies(rules, CompileRlsPoliciesOptions { db_role, settings,
+setting_types })` (utilize `compileRlsPolicies`, RFC §6.3) turns the same
+rules tree `RoleBased` reads into `{model: {policy: declaration}}`: per role
+and model, `<role>_read` (select, `using`), `<role>_insert` (`withCheck`),
+`<role>_update`, `<role>_delete`, each from the operation's leaf (`write`
+covering non-read operations). `"deny"` produces no policy, `none` / `allow`
+`TRUE`; `own` / `tenant` / `group` / `via` / `any` / `all` / `not` compile to
+the filter vocabulary with `$principal.<key>` values as settings
+(`settings[key]`, typed by `setting_types[key]`, else `uuid` / `uuid[]` for
+`group`). A principal key without a settings entry fails.
+
+### 16.5 Runtime
+
+- `RlsTransaction::begin(settings, role, soft_delete_flag)` returns the
+  statements a transaction starts with: `SELECT set_config($1, $2, true)` per
+  setting (values always bound, never interpolated) and `SET LOCAL ROLE
+  "<role>"`. Setting and role names are validated. No role means no identity
+  (`has_identity()` false).
+- `SettingValue` renders arrays comma-joined (null items empty), numbers as
+  JS `String(n)`, null as `null`, objects as `[object Object]`.
+- `raise_soft_delete_flag()` returns `set_config(flag, 'on', true)` once per
+  transaction, only with an identity and a configured flag.
+- `reset_statements(names)`: `RESET ROLE`, then each setting back to `''`.
+- `validate_config(bypass_role, soft_delete_flag)` checks the adapter
+  options.
+- `RlsConfig { role, settings, soft_delete_flag }`: `identity(context)` (the
+  role and settings as a string, part of cache keys) and `begin(conn,
+  context)` (opens a transaction on `conn` and runs the start statements).
+  `RlsConfig::begin` does not keep the `RlsTransaction`, so raising the
+  soft-delete flag is left to the caller.
+- Everything is transaction-scoped; session-level `SET` is never used.
+
+---
+
+## 17. Errors
+
+### 17.1 Types
+
+| Type | Where | Shape |
+| --- | --- | --- |
+| `OrmError` | Everything at runtime | `{ message: String, extensions: Option<Map> }`; `msg(..)`, `with_extensions(..)`; `Display` is the message. `Clone + PartialEq`. |
+| `DefinitionError` | Building a registry | `DefinitionError(String)` |
+| `RlsError` | `rls` (gqlize's `ScopeConfigurationError`) | `RlsError(String)` |
+| `CsvError` | `csv`, `write_csv`, `write_import` | `{ code, message, row, column, file, cause_code }`; `code` is `""` for a plain error (`is_plain`) |
+
+Messages follow gqlize / ormize wording where one exists, so the projection
+can pass them through.
+
+### 17.2 Representative messages
+
+| Message | When |
+| --- | --- |
+| `model `X` is defined twice` | Duplicate model name |
+| `relationship `S.r` targets `T`, which is not defined` | Unknown relationship target (definitions) |
+| `relationship `S.r`: belongsToMany needs `through`` | Missing `through` |
+| `Global filter 'n' on 'M' has an empty or missing 'where'.` / `... lists operation 'x'. Only 'read', 'update' and 'delete' are valid; 'create' has no rows to filter.` | `validate_filters` |
+| `model `M` is paranoid but its entity has no `deletedAt` / `deleted_at` column` | SeaORM description |
+| `Not permitted: '<op>' on '<M>' is out of scope for this principal.` | `scope::denied` (`ScopeDeniedError`): `miss` under `Throw`, a forged forced value |
+| `Not permitted: this '<op>' would leave a '<M>' row outside the scope this principal may reach.` | `scope::escape` (`ScopeEscapeError`) after a write |
+| `notNull Violation: <M>.<f> cannot be null` | Not-null validation |
+| `Validation error`, `SQLITE_CONSTRAINT: FOREIGN KEY constraint failed` | Constraint failures (§3.2) |
+| `cannot store <v> in a <ty> column` | `to_db_value` |
+| `the transaction has already finished` | Use after commit / rollback |
+
+### 17.3 CSV codes
+
+`CSV_UNSUPPORTED`, `CSV_TOO_LARGE`, `CSV_TOO_MANY_ROWS`,
+`CSV_TOO_MANY_FILES`, `CSV_HEADER`, `CSV_PARSE`, `CSV_ROW_INVALID`,
+`CSV_ROW_FAILED` (a row's write failed; `cause_code` keeps the write error's
+`extensions.code`), `CSV_ROW_NO_MATCH`. Row numbers are 1-based, the header
+excluded.
+
+---
+
+## 18. Concurrency and invariants
+
+- **Send + Sync.** `Connection`, `Transaction`, `DynEntity`, `Permission`,
+  `MutationPlugin`, `CacheStore`, `KeyTranslator`, `CsvRows` and every
+  closure type are `Send + Sync`; adapter futures are `Send`.
+- **No lock across `.await`.** `clippy::await_holding_lock` is denied.
+  `std::sync::Mutex` guards (cache state, batches, Diesel transactions,
+  `ScopeCx::after_commit` / `trace`) are released before any await; poisoned
+  locks are recovered (`into_inner`) rather than panicking, except a Diesel
+  transaction's connection, which reports `the transaction's connection is
+  poisoned`.
+- **Atomic entries.** Each mutation entry, each CSV upload and each import
+  is one transaction (or savepoint); a failure rolls back exactly that unit.
+- **Scope is re-checked.** Every root create / update / restore and every
+  link that moves a key is re-counted under the scope after the write and
+  rolled back if it escaped (§12.4).
+- **Claimed writes have one path.** A claimed model is written by ormize only
+  under `ScopeCx::direct` (§13); CSV to it goes to the plugin or is refused.
+- **Deterministic shape.** Fields, associations and models keep definition
+  order (`IndexMap`), which fixes the projection's field order.
+- **Cache safety.** Reads inside a transaction are never cached unless the
+  transaction is a read-only RLS wrap; RLS reads key on the reader's
+  identity; writes bump every tag they can reach.
+- **RLS values are bound.** Settings are passed as parameters and roles are
+  validated and quoted; nothing is session-scoped.
+
+---
+
+## 19. Differences from TS ormize and unsupported features
+
+| TS ormize / gqlize | ormize-rs |
+| --- | --- |
+| Sequelize models and the Sequelize adapter | sea-query statements over SeaORM or Diesel adapters; Sequelize's naming, ordering, operator and error semantics reproduced where they are visible |
+| Closures inside the definition (methods, hooks, `before` / `after`, operators, overrides) | Declarations stay in `Definition`; implementations live on `Model::methods` (§10) |
+| Global ids decoded inside ormize | Raw keys; the projection supplies a `KeyTranslator` (§9.1) |
+| One write path | A `MutationPlugin` can take over claimed models' writes (§13); not in TS ormize |
+| `syncRowSecurity` against a live database | Not ported; `generate_rls_sql` prints the idempotent script (§16.3) |
+| `belongsToMany` hops in RLS policies | Not supported (§16.2) |
+| `belongsToMany` via SeaORM `belongs_to` / `has_*` helpers | Use `belongs_to_many::<J>`; a `BelongsToMany` kind in the plain relationship list fails (`belongsToMany is not supported yet`) |
+| Sequelize pluralization | Common English rules only; set `tableName` when sharing a database with a gqlize deployment |
+| Composite keys in relationships | Single-column keys only (SeaORM description refuses others) |
+| Eager `belongsToMany` includes | Not JOINed by `list_eager` |
+| Range / array / regexp operators | Postgres only, as in Sequelize (§7.2) |
+| A role rule's `any` drops its branches' `set`s, so an `any` of `own` / `tenant` branches creates unscoped | The first forcing branch's values are forced and the row is re-checked against the OR (§11.2) |
+| `add` on a belongsTo / hasOne is not in the schema (and has no accessor to run) | Refused with an error (§9.6); a filter-form `remove` on one is refused too |
+
+### 19.1 Notes on the code as it stands
+
+No known defects are recorded. Behaviour that differs from TS ormize on
+purpose is in the table above.
+
+---
+
+## 20. Tests and conformance
+
+| Location | Covers |
+| --- | --- |
+| `tests/rls.rs` + `tests/rls/` | RLS conformance. Every fixture in `tests/rls/fixtures` (`compile`, `declared`, `errors`, `hops`, `runtime`) is run through the port and compared **byte for byte** with `tests/rls/golden`, written by the real gqlize via `tests/rls/harness.ts` and `tests/rls/regen.sh` (gqlize commit `1da633259e3f403a2247b7223a98fb773c061ac0`, run in a `node:24-bookworm` container). Tests: `declared_policies`, `compiled_role_rules`, `hop_functions`, `errors_and_edge_cases`, `transaction_runtime`. Goldens are never edited by hand: add a fixture and regenerate. |
+| `tests/adapters.rs` | One scenario (creates with nested creates, a failing entry rolling back as a whole, filters / ordering / paging, an eager find, update and delete, savepoints, a dropped transaction rolling back) run through each adapter on SQLite; with both adapters on, they must agree row for row. With `ORMIZE_PG_A`/`_B` or `ORMIZE_MYSQL_A`/`_B` (two empty databases each) the same comparison runs on Postgres / MySQL, skipped otherwise. Also: a Diesel `table!` as a model, a SeaORM entity model on its own adapter (pool and transactions), and that a SeaORM entity model fails cleanly on another adapter. |
+| `tests/plugin.rs` | A claimed model's `mutate` goes to the plugin (nothing written, context passed, `MutationArgs` survive a JSON round trip); an unclaimed model is written; a `direct` scope writes the claimed model; CSV uploads to a claimed model go to `MutationPlugin::csv` (with their `apply`), or are refused by the default and write nothing. |
+| `tests/writes.rs` | `RoleBased` `any` on create (the forced value and the OR, a forged value refused, a create never unscoped); the create re-check catching a hook that moves a forced value (for `own` and `any`); transforms from `MutationArgs::apply` only, on create and update; `write_import` returning `after`'s rows; `add` refused on belongsTo / hasOne, `remove` taking `true` / `false` only, `set` linking. |
+| `tests/replicas.rs` | `ReadReplicas` over two SQLite files that do not replicate: writes land on the primary, a read outside a transaction is answered by the replica, reads and writes inside a transaction run on the primary, and with no replicas everything reads the primary. |
+| `tests/common/` | A SQLite file through whichever adapter is compiled in (SeaORM, else Diesel) and the registry's tables, so `plugin`, `writes` and `replicas` run under every feature set. |
+| Unit tests in `src/` | `adapter::replicas` (`is_read`), `cache` (concurrent reads share one fetch; invalidation), `csv` (`write_csv` quoting), `csv::read` (csv-parse behaviour),
+`csv::header` (header paths, cell readers), `model` (default key names, pluralization), `permission` (`deepmerge`, role gates, scope sugar). |
+
+Query behaviour beyond these (filters, reads, writes, scopes, hooks, CSV
+end to end) is covered by gqlize-rs's conformance suite, which pins this
+crate by `rev`; AGENTS.md requires running it against a path dependency
+before that pin moves.
+
+Commands (README, AGENTS.md):
+
+```sh
+cargo test                                   # SeaORM, SQLite
+cargo test --features diesel                 # both adapters, and that they agree
+cargo test --no-default-features --features diesel,sqlite   # Diesel alone
+cargo check --no-default-features --features diesel,sqlite
+cargo clippy --all-targets --all-features -- -D warnings
+GQLIZE_SRC=/path/to/gqlize tests/rls/regen.sh tests/rls/fixtures/<name>.json
+```

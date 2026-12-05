@@ -565,18 +565,19 @@ fn compare_leaf(
     let Some(value) = value else {
         return Leaf::Deny;
     };
+    let where_ = Some(serde_json::json!({ field.clone(): { "eq": value } }));
     if op == ScopeOperation::Create {
+        // a create has no rows to narrow: the value is forced onto the row,
+        // and the `where` is what the created row is re-checked against
+        // (so a `before` hook or transform cannot move it out of scope)
         let mut set = Map::new();
         set.insert(field, value.clone());
         return Leaf::Filter {
-            where_: None,
+            where_,
             set: Some(set),
         };
     }
-    Leaf::Filter {
-        where_: Some(serde_json::json!({ field: { "eq": value } })),
-        set: None,
-    }
+    Leaf::Filter { where_, set: None }
 }
 
 fn compile_leaf(leaf: &Value, principal: Option<&Map<String, Value>>, op: ScopeOperation) -> Leaf {
@@ -617,22 +618,42 @@ fn compile_leaf(leaf: &Value, principal: Option<&Map<String, Value>>, op: ScopeO
         if live.contains(&Leaf::Unscoped) {
             return Leaf::Unscoped;
         }
-        let wheres: Vec<Value> = live
-            .into_iter()
-            .filter_map(|b| match b {
-                Leaf::Filter { where_, .. } => where_,
-                _ => None,
-            })
-            .collect();
+        // Every branch's `where` (on a create an `own` / `tenant` branch
+        // carries its forced value as one too) is ORed. A create forces the
+        // values of the first branch that forces any, so it never runs
+        // unscoped, and the created row is re-checked against the OR. TS
+        // ormize drops the `set`s here, leaving an `any` of `own` / `tenant`
+        // branches unscoped on create.
+        let mut wheres: Vec<Value> = Vec::new();
+        let mut forced: Option<Map<String, Value>> = None;
+        for branch in live {
+            let Leaf::Filter { where_, set } = branch else {
+                continue;
+            };
+            let w = match (where_, &set) {
+                (Some(w), _) => w,
+                // forced values alone: the row must carry them
+                (None, Some(s)) if !s.is_empty() => Value::Object(
+                    s.iter()
+                        .map(|(k, v)| (k.clone(), serde_json::json!({ "eq": v })))
+                        .collect(),
+                ),
+                (None, _) => return Leaf::Unscoped,
+            };
+            wheres.push(w);
+            if forced.is_none() {
+                forced = set;
+            }
+        }
         return match wheres.len() {
             0 => Leaf::Unscoped,
             1 => Leaf::Filter {
                 where_: wheres.into_iter().next(),
-                set: None,
+                set: forced,
             },
             _ => Leaf::Filter {
                 where_: Some(serde_json::json!({ "or": wheres })),
-                set: None,
+                set: forced,
             },
         };
     }
@@ -775,7 +796,7 @@ mod tests {
         assert_eq!(
             p.scope("Task", ScopeOperation::Create, &ctx),
             Scope::Filter {
-                where_: None,
+                where_: Some(json!({"ownerId": {"eq": 7}})),
                 set: Some(json!({"ownerId": 7}).as_object().unwrap().clone())
             }
         );

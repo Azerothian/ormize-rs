@@ -12,8 +12,8 @@
 //! - `__via` markers (from [`compile_rls_policies`](super::compile_rls_policies))
 //!   resolve into `is` / `some` chains against the association graph.
 //!
-//! `belongsToMany` hops are not ported: the model layer has no
-//! `belongsToMany` yet.
+//! Policy hops through a `belongsToMany` are not ported (the model layer
+//! has `belongsToMany`; a quantifier over one in a policy fails).
 
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value};

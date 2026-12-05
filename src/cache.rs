@@ -18,11 +18,13 @@
 //! - [`CacheOptions::vary`] partitions entries by something about the caller
 //!   the query does not show (a row scope is in the query already).
 //!
-//! Every write through the model layer bumps every model's generation: a
-//! nested write can touch any related model, and a read that filters through
-//! a relationship depends on it, so nothing finer is safe without tracking
-//! both. A host that writes behind the model layer's back calls
-//! [`ReadCache::invalidate`] or [`ReadCache::clear`].
+//! A write through the model layer bumps the generation of the model it
+//! wrote and of every model (and join table) its associations reach,
+//! transitively ([`write_tags`]): a nested write can touch any of them, and
+//! a read that filters through a relationship tags the models it reaches
+//! ([`read_tags`]), so both sides meet on the same tags. A host that writes
+//! behind the model layer's back calls [`ReadCache::invalidate`] or
+//! [`ReadCache::clear`].
 
 use std::collections::HashMap;
 use std::future::Future;
