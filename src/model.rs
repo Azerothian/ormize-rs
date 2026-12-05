@@ -76,7 +76,8 @@ pub struct JoinTable {
     pub table: String,
     /// The `createdAt` / `updatedAt` columns Sequelize stamps on new links.
     pub timestamps: Option<(String, String)>,
-    /// The SeaORM junction entity (absent for JSON definitions).
+    /// The junction's operations (a SeaORM junction entity, or a
+    /// [`crate::table::TableEntity`] once the registry attaches tables).
     pub entity: Option<crate::entity::EntityHandle>,
 }
 
@@ -140,8 +141,9 @@ pub struct Model {
     pub primary_key: String,
     /// Every primary key field (a join model's key is composite).
     pub primary_keys: Vec<String>,
-    /// The SeaORM entity behind the model (absent for a registry built from
-    /// JSON definitions, which can print a schema but not execute it).
+    /// The model's operations: its SeaORM entity, or a
+    /// [`crate::table::TableEntity`] over its fields (every registry
+    /// attaches one to models without an entity).
     pub entity: Option<crate::entity::EntityHandle>,
     /// Implementations of the definition's class and instance methods.
     pub methods: Methods,
@@ -157,17 +159,14 @@ pub struct MethodCall {
     pub context: serde_json::Value,
     /// An instance method's row (field-keyed); `None` for a class method.
     pub row: Option<serde_json::Map<String, serde_json::Value>>,
-    pub conn: sea_orm::DatabaseConnection,
+    pub conn: crate::adapter::Pool,
     pub registry: std::sync::Arc<Registry>,
 }
 
 impl MethodCall {
     /// A reader over the registry, for queries in a method.
     pub fn reader(&self) -> crate::read::Reader<'_> {
-        crate::read::Reader::new(
-            &self.registry,
-            sea_orm::ConnectionTrait::get_database_backend(&self.conn),
-        )
+        crate::read::Reader::new(&self.registry, self.conn.backend())
     }
 }
 
@@ -562,10 +561,12 @@ impl Registry {
                     .insert(rel.name.clone(), assoc);
             }
         }
-        Ok(Registry {
+        let mut registry = Registry {
             models,
             cache: None,
-        })
+        };
+        registry.attach_tables();
+        Ok(registry)
     }
 
     /// gqlize `writableForeignKeys`: make every plain foreign key client
@@ -633,13 +634,22 @@ fn base_model(def: Definition) -> Model {
         fields.insert(name.clone(), field_meta(name, f));
     }
     if def.options.timestamps {
+        // a timestamp declared as a field keeps its column (`field`)
+        let stamp = |fields: &IndexMap<String, FieldMeta>, name: &str| {
+            let mut t = timestamp(name);
+            if let Some(f) = fields.get(name) {
+                t.column = f.column.clone();
+            }
+            t
+        };
         for name in ["createdAt", "updatedAt"] {
-            fields.insert(name.into(), timestamp(name));
+            let t = stamp(&fields, name);
+            fields.insert(name.into(), t);
         }
         if def.options.paranoid {
             // gqlize quirk: Sequelize's deletedAt attribute is not
             // `allowNull: true`, so the field is `GQLTDate!` on the wire
-            let mut deleted = timestamp("deletedAt");
+            let mut deleted = stamp(&fields, "deletedAt");
             deleted.ddl_not_null = false;
             fields.insert("deletedAt".into(), deleted);
         }
@@ -668,7 +678,7 @@ fn base_model(def: Definition) -> Model {
 fn field_meta(name: &str, f: &FieldDefinition) -> FieldMeta {
     FieldMeta {
         name: name.into(),
-        column: name.into(),
+        column: f.field.clone().unwrap_or_else(|| name.into()),
         data_type: f.data_type.clone(),
         primary_key: f.primary_key,
         allow_null: f.allow_null == Some(true),

@@ -25,12 +25,25 @@ impl RlsStatement {
         }
     }
 
+    /// As an adapter statement (values bound as text).
+    pub fn to_stmt(&self) -> crate::adapter::Stmt {
+        crate::adapter::Stmt::new(
+            self.sql.clone(),
+            self.values
+                .iter()
+                .cloned()
+                .map(|v| sea_query::Value::String(Some(v)))
+                .collect(),
+        )
+    }
+
     /// As a SeaORM statement for a Postgres connection.
+    #[cfg(feature = "sea-orm")]
     pub fn to_statement(&self) -> sea_orm::Statement {
         sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
             self.sql.clone(),
-            self.values.iter().cloned().map(sea_orm::Value::from),
+            self.values.iter().cloned().map(sea_query::Value::from),
         )
     }
 }
@@ -305,10 +318,9 @@ impl RlsConfig {
     /// applied (RFC §6.5).
     pub async fn begin(
         &self,
-        conn: &sea_orm::DatabaseConnection,
+        conn: &dyn crate::adapter::Connection,
         context: &serde_json::Value,
-    ) -> Result<sea_orm::DatabaseTransaction, crate::OrmError> {
-        use sea_orm::{ConnectionTrait, TransactionTrait};
+    ) -> Result<Box<dyn crate::adapter::Transaction>, crate::OrmError> {
         let role = (self.role)(context);
         let (_, statements) = RlsTransaction::begin(
             (self.settings)(context),
@@ -318,7 +330,7 @@ impl RlsConfig {
         .map_err(|e| crate::OrmError::msg(e.0))?;
         let txn = conn.begin().await?;
         for st in statements {
-            txn.execute_raw(st.to_statement()).await?;
+            txn.execute(st.to_stmt()).await?;
         }
         Ok(txn)
     }

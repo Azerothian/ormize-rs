@@ -34,7 +34,7 @@ pub struct ScopeCx {
     pub bypass: std::collections::HashSet<String>,
     /// The request's transaction, when Postgres row-level security applies
     /// (opened with the request's settings and role).
-    pub txn: Option<Arc<sea_orm::DatabaseTransaction>>,
+    pub txn: Option<Arc<dyn crate::adapter::Transaction>>,
     /// The request's batched relationship reads ([`crate::read::Batches`]).
     pub batches: Arc<crate::read::Batches>,
     /// The request's transaction holds reads only (an RLS query): its reads

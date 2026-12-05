@@ -1,0 +1,357 @@
+//! A model's table run from its metadata alone: sea-query statements over
+//! any [`crate::adapter`]. This is how models from gqlize `Definition`s and
+//! Diesel tables run (a SeaORM entity uses its own query API instead).
+
+use sea_query::{
+    Alias, ColumnDef, ColumnType, Condition, Expr, ExprTrait, Order, Query, SimpleExpr,
+    TableCreateStatement,
+};
+use serde_json::{Map, Value};
+
+use crate::adapter::{query_u64, Backend, BoxFut, ColumnSpec, Db};
+use crate::convert::{column_type, from_db_value, to_db_value};
+use crate::entity::{DynEntity, Find};
+use crate::model::{Model, Registry};
+use crate::OrmError;
+
+/// One column of a [`TableEntity`].
+#[derive(Debug, Clone)]
+pub struct TableColumn {
+    pub name: String,
+    pub ty: ColumnType,
+    pub primary_key: bool,
+    pub auto_increment: bool,
+    pub not_null: bool,
+    pub unique: bool,
+}
+
+/// A table described by its columns.
+#[derive(Debug, Clone)]
+pub struct TableEntity {
+    pub table: String,
+    pub columns: Vec<TableColumn>,
+    specs: Vec<ColumnSpec>,
+}
+
+impl TableEntity {
+    pub fn new(table: impl Into<String>, columns: Vec<TableColumn>) -> Self {
+        let specs = columns
+            .iter()
+            .map(|c| ColumnSpec::new(c.name.clone(), c.ty.clone()))
+            .collect();
+        TableEntity {
+            table: table.into(),
+            columns,
+            specs,
+        }
+    }
+
+    /// A model's table: one column per field.
+    pub fn of(m: &Model) -> Self {
+        let columns = m
+            .fields
+            .values()
+            .map(|f| TableColumn {
+                name: f.column.clone(),
+                ty: column_type(&f.data_type),
+                primary_key: f.primary_key,
+                auto_increment: f.auto_increment,
+                not_null: f.primary_key || f.ddl_not_null,
+                unique: f.unique,
+            })
+            .collect();
+        TableEntity::new(m.table.clone(), columns)
+    }
+
+    /// A `belongsToMany` join table without a model: its two keys (typed as
+    /// the keys they point at) and, when set, its timestamps.
+    pub fn join(
+        table: &str,
+        keys: [(&str, ColumnType); 2],
+        timestamps: Option<&(String, String)>,
+    ) -> Self {
+        let mut columns: Vec<TableColumn> = keys
+            .into_iter()
+            .map(|(name, ty)| TableColumn {
+                name: name.to_string(),
+                ty,
+                primary_key: true,
+                auto_increment: false,
+                not_null: true,
+                unique: false,
+            })
+            .collect();
+        if let Some((c, u)) = timestamps {
+            for n in [c, u] {
+                columns.push(TableColumn {
+                    name: n.clone(),
+                    ty: ColumnType::DateTime,
+                    primary_key: false,
+                    auto_increment: false,
+                    not_null: true,
+                    unique: false,
+                });
+            }
+        }
+        TableEntity::new(table, columns)
+    }
+
+    fn column(&self, name: &str) -> Result<&TableColumn, OrmError> {
+        self.columns
+            .iter()
+            .find(|c| c.name == name)
+            .ok_or_else(|| OrmError::msg(format!("{} has no column `{name}`", self.table)))
+    }
+
+    fn row(&self, values: Vec<sea_query::Value>) -> Map<String, Value> {
+        self.columns
+            .iter()
+            .zip(values)
+            .map(|(c, v)| (c.name.clone(), from_db_value(v)))
+            .collect()
+    }
+
+    fn values(&self, values: Map<String, Value>) -> Result<Vec<(Alias, SimpleExpr)>, OrmError> {
+        values
+            .into_iter()
+            .map(|(col, v)| {
+                let c = self.column(&col)?;
+                Ok((Alias::new(col), SimpleExpr::from(to_db_value(&c.ty, &v)?)))
+            })
+            .collect()
+    }
+
+    fn select(&self) -> sea_query::SelectStatement {
+        let mut q = Query::select();
+        q.from(Alias::new(&self.table));
+        for c in &self.columns {
+            q.column(Alias::new(&c.name));
+        }
+        q
+    }
+
+    async fn insert_row(
+        &self,
+        db: Db<'_>,
+        values: Map<String, Value>,
+    ) -> Result<Map<String, Value>, OrmError> {
+        let backend = db.backend();
+        let given_pk: Vec<(String, Value)> = self
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .filter_map(|c| values.get(&c.name).map(|v| (c.name.clone(), v.clone())))
+            .collect();
+        let pairs = self.values(values)?;
+        let mut q = Query::insert();
+        q.into_table(Alias::new(&self.table));
+        if pairs.is_empty() {
+            q.or_default_values();
+        } else {
+            let (cols, vals): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+            q.columns(cols);
+            q.values(vals).map_err(|e| OrmError::msg(e.to_string()))?;
+        }
+        if backend.returning() {
+            q.returning(
+                Query::returning().columns(self.columns.iter().map(|c| Alias::new(&c.name))),
+            );
+            let rows = db.query(backend.build(&q), &self.specs).await?;
+            return rows.into_iter().next().map(|r| self.row(r)).ok_or_else(|| {
+                OrmError::msg(format!("INSERT into {} returned no row", self.table))
+            });
+        }
+        // MySQL: read the row back by its key
+        let r = db.execute(backend.build(&q)).await?;
+        let mut key = Condition::all();
+        let pks: Vec<&TableColumn> = self.columns.iter().filter(|c| c.primary_key).collect();
+        for c in &pks {
+            let v = match given_pk.iter().find(|(n, _)| n == &c.name) {
+                Some((_, v)) => to_db_value(&c.ty, v)?,
+                None if c.auto_increment || pks.len() == 1 => {
+                    to_db_value(&c.ty, &Value::from(r.last_insert_id))?
+                }
+                None => {
+                    return Err(OrmError::msg(format!(
+                        "INSERT into {}: no value for key `{}`",
+                        self.table, c.name
+                    )))
+                }
+            };
+            key = key.add(Expr::col(Alias::new(&c.name)).eq(v));
+        }
+        let mut sel = self.select();
+        sel.cond_where(key).limit(1);
+        let rows = db.query(backend.build(&sel), &self.specs).await?;
+        rows.into_iter()
+            .next()
+            .map(|r| self.row(r))
+            .ok_or_else(|| OrmError::msg(format!("the row inserted into {} is gone", self.table)))
+    }
+}
+
+impl DynEntity for TableEntity {
+    fn table(&self) -> &str {
+        &self.table
+    }
+
+    fn find<'a>(
+        &'a self,
+        db: Db<'a>,
+        q: Find,
+    ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, OrmError>> {
+        Box::pin(async move {
+            let mut s = self.select();
+            s.cond_where(q.condition);
+            for (col, desc) in &q.order {
+                self.column(col)?;
+                s.order_by(
+                    (Alias::new(&self.table), Alias::new(col)),
+                    if *desc { Order::Desc } else { Order::Asc },
+                );
+            }
+            if let Some(l) = q.limit {
+                s.limit(l);
+            }
+            if let Some(o) = q.offset {
+                if q.limit.is_none() && db.backend() != Backend::Postgres {
+                    // SQLite and MySQL need a LIMIT before an OFFSET
+                    s.limit(i64::MAX as u64);
+                }
+                s.offset(o);
+            }
+            let rows = db.query(db.backend().build(&s), &self.specs).await?;
+            Ok(rows.into_iter().map(|r| self.row(r)).collect())
+        })
+    }
+
+    fn columns(&self) -> Vec<ColumnSpec> {
+        self.specs.clone()
+    }
+
+    fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
+        Box::pin(async move {
+            let mut s = Query::select();
+            s.expr_as(Expr::cust("COUNT(*)"), Alias::new("n"))
+                .from(Alias::new(&self.table))
+                .cond_where(condition);
+            query_u64(db, db.backend().build(&s)).await
+        })
+    }
+
+    fn insert<'a>(
+        &'a self,
+        db: Db<'a>,
+        values: Map<String, Value>,
+    ) -> BoxFut<'a, Result<Map<String, Value>, OrmError>> {
+        Box::pin(self.insert_row(db, values))
+    }
+
+    fn update<'a>(
+        &'a self,
+        db: Db<'a>,
+        values: Map<String, Value>,
+        condition: Condition,
+    ) -> BoxFut<'a, Result<u64, OrmError>> {
+        Box::pin(async move {
+            if values.is_empty() {
+                return Ok(0);
+            }
+            let mut q = Query::update();
+            q.table(Alias::new(&self.table))
+                .values(self.values(values)?)
+                .cond_where(condition);
+            Ok(db.execute(db.backend().build(&q)).await?.rows_affected)
+        })
+    }
+
+    fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
+        Box::pin(async move {
+            let mut q = Query::delete();
+            q.from_table(Alias::new(&self.table)).cond_where(condition);
+            Ok(db.execute(db.backend().build(&q)).await?.rows_affected)
+        })
+    }
+
+    fn create_table(&self, backend: Backend) -> TableCreateStatement {
+        let mut t = sea_query::Table::create();
+        t.table(Alias::new(&self.table)).if_not_exists();
+        let pks: Vec<&TableColumn> = self.columns.iter().filter(|c| c.primary_key).collect();
+        for c in &self.columns {
+            let mut d = ColumnDef::new_with_type(Alias::new(&c.name), c.ty.clone());
+            if c.not_null {
+                d.not_null();
+            }
+            if c.unique && !c.primary_key {
+                d.unique_key();
+            }
+            if pks.len() == 1 && c.primary_key {
+                d.primary_key();
+                if c.auto_increment {
+                    d.auto_increment();
+                }
+            }
+            t.col(&mut d);
+        }
+        if pks.len() > 1 {
+            let mut k = sea_query::Index::create();
+            for c in &pks {
+                k.col(Alias::new(&c.name));
+            }
+            t.primary_key(&mut k);
+        }
+        let _ = backend;
+        t
+    }
+}
+
+impl Registry {
+    /// Give every model (and model-less join table) without an entity a
+    /// [`TableEntity`], so it runs on any adapter.
+    pub fn attach_tables(&mut self) {
+        let key_type = |r: &Registry, model: &str, key: &str| {
+            r.model(model)
+                .and_then(|m| m.field(key))
+                .map(|f| column_type(&f.data_type))
+                .unwrap_or(ColumnType::Integer)
+        };
+        let mut joins = Vec::new();
+        for m in self.models.values() {
+            for a in m.associations.values() {
+                let (Some(j), Some(other), Some(tk)) = (&a.join, &a.other_key, &a.target_key)
+                else {
+                    continue;
+                };
+                if j.entity.is_some() {
+                    continue;
+                }
+                let e = TableEntity::join(
+                    &j.table,
+                    [
+                        (&a.foreign_key, key_type(self, &a.source, &a.source_key)),
+                        (other, key_type(self, &a.target, tk)),
+                    ],
+                    j.timestamps.as_ref(),
+                );
+                joins.push((m.name.clone(), a.name.clone(), e));
+            }
+        }
+        for (model, assoc, e) in joins {
+            if let Some(j) = self
+                .models
+                .get_mut(&model)
+                .and_then(|m| m.associations.get_mut(&assoc))
+                .and_then(|a| a.join.as_mut())
+            {
+                j.entity = Some(crate::entity::EntityHandle(std::sync::Arc::new(e)));
+            }
+        }
+        for m in self.models.values_mut() {
+            if m.entity.is_none() {
+                m.entity = Some(crate::entity::EntityHandle(std::sync::Arc::new(
+                    TableEntity::of(m),
+                )));
+            }
+        }
+    }
+}

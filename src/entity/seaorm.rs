@@ -25,101 +25,24 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use sea_orm::sea_query::{Alias, ColumnType, Expr, IntoCondition, Order, SimpleExpr, TableRef};
+use sea_orm::sea_query::{Order, SimpleExpr, TableRef};
 use sea_orm::{
-    ActiveModelBehavior, ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection,
-    DatabaseTransaction, DbErr, EntityTrait, IdenStatic, IntoActiveModel, Iterable, ModelTrait,
-    PaginatorTrait, PrimaryKeyToColumn, PrimaryKeyTrait, QueryFilter, QueryOrder, QuerySelect,
-    RelationDef, RelationTrait, RelationType, Schema,
+    ActiveModelBehavior, ActiveModelTrait, ColumnTrait, Condition, EntityTrait, IdenStatic,
+    IntoActiveModel, Iterable, ModelTrait, PaginatorTrait, PrimaryKeyToColumn, PrimaryKeyTrait,
+    QueryFilter, QueryOrder, QuerySelect, RelationDef, RelationTrait, RelationType, Schema,
 };
 use serde_json::{Map, Value};
 
+use super::{camel_case, BoxFut, Db, DynEntity, EntityHandle, Find};
+use crate::adapter::sea_orm::SeaRef;
+use crate::adapter::Backend;
 use crate::definition::{Comments, Definition, ModelOptions, RelationshipKind};
 use crate::model::{Association, DefinitionError, FieldMeta, Model, Registry};
-
-pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Where a statement runs: the pool, or an open transaction.
-#[derive(Clone, Copy)]
-pub enum Db<'a> {
-    Conn(&'a DatabaseConnection),
-    Txn(&'a DatabaseTransaction),
-}
-
-macro_rules! with_db {
-    ($db:expr, |$c:ident| $body:expr) => {
-        match $db {
-            Db::Conn($c) => $body,
-            Db::Txn($c) => $body,
-        }
-    };
-}
-
-/// A read: filter, order, page.
-#[derive(Debug, Clone)]
-pub struct Find {
-    pub condition: Condition,
-    /// `(column, descending)` pairs.
-    pub order: Vec<(String, bool)>,
-    pub limit: Option<u64>,
-    pub offset: Option<u64>,
-}
-
-impl Default for Find {
-    fn default() -> Self {
-        Find {
-            condition: Condition::all(),
-            order: Vec::new(),
-            limit: None,
-            offset: None,
-        }
-    }
-}
-
-/// One entity's operations, type-erased so the engine can serve every
-/// registered entity through one interface. Rows are JSON maps keyed by
-/// **column** name.
-pub trait DynEntity: Send + Sync {
-    fn table(&self) -> &str;
-    fn find<'a>(
-        &'a self,
-        db: Db<'a>,
-        q: Find,
-    ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, DbErr>>;
-    fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, DbErr>>;
-    /// A row of this entity inside a raw result, its columns named
-    /// `{prefix}{column}` (a JOIN's `"books.id"`); `None` when they are all
-    /// NULL (a LEFT JOIN that matched nothing).
-    fn decode_prefixed(
-        &self,
-        r: &sea_orm::QueryResult,
-        prefix: &str,
-    ) -> Result<Option<Map<String, Value>>, DbErr>;
-    /// Insert one row from column values; returns the inserted row.
-    fn insert<'a>(
-        &'a self,
-        db: Db<'a>,
-        values: Map<String, Value>,
-    ) -> BoxFut<'a, Result<Map<String, Value>, DbErr>>;
-    /// `UPDATE ... SET <values> WHERE <condition>`; returns rows affected.
-    fn update<'a>(
-        &'a self,
-        db: Db<'a>,
-        values: Map<String, Value>,
-        condition: Condition,
-    ) -> BoxFut<'a, Result<u64, DbErr>>;
-    /// `DELETE ... WHERE <condition>`; returns rows affected.
-    fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, DbErr>>;
-    /// Register the entity's table on a SeaORM schema builder.
-    fn register_schema(&self, builder: sea_orm::SchemaBuilder) -> sea_orm::SchemaBuilder;
-    /// The `CREATE TABLE` statement for `backend` (tests without a slice).
-    fn create_table(&self, backend: sea_orm::DbBackend)
-        -> sea_orm::sea_query::TableCreateStatement;
-}
+use crate::with_sea;
+use crate::OrmError;
 
 struct Handle<E>(PhantomData<fn() -> E>);
 
@@ -127,11 +50,11 @@ impl<E> Handle<E>
 where
     E: EntityTrait,
 {
-    fn column(name: &str) -> Result<E::Column, DbErr> {
+    fn column(name: &str) -> Result<E::Column, OrmError> {
         E::Column::iter()
             .find(|c| c.as_str() == name)
             .ok_or_else(|| {
-                DbErr::Custom(format!(
+                OrmError::msg(format!(
                     "{} has no column `{name}`",
                     E::default().table_name()
                 ))
@@ -153,7 +76,7 @@ where
         &'a self,
         db: Db<'a>,
         q: Find,
-    ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, DbErr>> {
+    ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, OrmError>> {
         Box::pin(async move {
             let mut select = E::find().filter(q.condition);
             for (col, desc) in &q.order {
@@ -166,44 +89,33 @@ where
             if let Some(o) = q.offset {
                 select = select.offset(o);
             }
-            let models = with_db!(db, |c| select.all(c).await)?;
+            let r = SeaRef::of(db).await?;
+            let models = with_sea!(r, |c| select.all(c).await)?;
             Ok(models.iter().map(model_json::<E>).collect())
         })
     }
 
-    fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, DbErr>> {
-        Box::pin(async move { with_db!(db, |c| E::find().filter(condition).count(c).await) })
+    fn columns(&self) -> Vec<crate::adapter::ColumnSpec> {
+        E::Column::iter()
+            .map(|c| crate::adapter::ColumnSpec::new(c.as_str(), c.def().get_column_type().clone()))
+            .collect()
     }
 
-    fn decode_prefixed(
-        &self,
-        r: &sea_orm::QueryResult,
-        prefix: &str,
-    ) -> Result<Option<Map<String, Value>>, DbErr> {
-        use sea_orm::FromQueryResult;
-        // a LEFT JOIN miss: the primary key is NULL
-        let pk = E::PrimaryKey::iter()
-            .next()
-            .map(|k| k.into_column().as_str().to_string())
-            .unwrap_or_default();
-        if r.try_get::<Option<sea_orm::prelude::Json>>(prefix, &pk)
-            .is_ok_and(|v| v.is_none())
-            || r.try_get::<Option<i64>>(prefix, &pk)
-                .is_ok_and(|v| v.is_none())
-            || r.try_get::<Option<String>>(prefix, &pk)
-                .is_ok_and(|v| v.is_none())
-        {
-            return Ok(None);
-        }
-        let m = <E::Model as FromQueryResult>::from_query_result(r, prefix)?;
-        Ok(Some(model_json::<E>(&m)))
+    fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
+        Box::pin(async move {
+            let r = SeaRef::of(db).await?;
+            Ok(with_sea!(r, |c| E::find()
+                .filter(condition)
+                .count(c)
+                .await)?)
+        })
     }
 
     fn insert<'a>(
         &'a self,
         db: Db<'a>,
         values: Map<String, Value>,
-    ) -> BoxFut<'a, Result<Map<String, Value>, DbErr>> {
+    ) -> BoxFut<'a, Result<Map<String, Value>, OrmError>> {
         Box::pin(async move {
             let mut am = <E::ActiveModel as ActiveModelTrait>::default();
             for (col, v) in values {
@@ -213,7 +125,8 @@ where
                     crate::convert::to_db_value(c.def().get_column_type(), &v)?,
                 );
             }
-            let model = with_db!(db, |c| am.insert(c).await)?;
+            let r = SeaRef::of(db).await?;
+            let model = with_sea!(r, |c| am.insert(c).await)?;
             Ok(model_json::<E>(&model))
         })
     }
@@ -223,7 +136,7 @@ where
         db: Db<'a>,
         values: Map<String, Value>,
         condition: Condition,
-    ) -> BoxFut<'a, Result<u64, DbErr>> {
+    ) -> BoxFut<'a, Result<u64, OrmError>> {
         Box::pin(async move {
             if values.is_empty() {
                 return Ok(0);
@@ -236,13 +149,15 @@ where
                     SimpleExpr::from(crate::convert::to_db_value(c.def().get_column_type(), &v)?),
                 );
             }
-            Ok(with_db!(db, |c| q.exec(c).await)?.rows_affected)
+            let r = SeaRef::of(db).await?;
+            Ok(with_sea!(r, |c| q.exec(c).await)?.rows_affected)
         })
     }
 
-    fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, DbErr>> {
+    fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
         Box::pin(async move {
-            Ok(with_db!(db, |c| E::delete_many().filter(condition).exec(c).await)?.rows_affected)
+            let r = SeaRef::of(db).await?;
+            Ok(with_sea!(r, |c| E::delete_many().filter(condition).exec(c).await)?.rows_affected)
         })
     }
 
@@ -250,11 +165,8 @@ where
         builder.register(E::default())
     }
 
-    fn create_table(
-        &self,
-        backend: sea_orm::DbBackend,
-    ) -> sea_orm::sea_query::TableCreateStatement {
-        Schema::new(backend).create_table_from_entity(E::default())
+    fn create_table(&self, backend: Backend) -> sea_orm::sea_query::TableCreateStatement {
+        Schema::new(backend.into()).create_table_from_entity(E::default())
     }
 }
 
@@ -268,16 +180,6 @@ fn model_json<E: EntityTrait>(m: &E::Model) -> Map<String, Value> {
         );
     }
     out
-}
-
-/// A column reference for conditions and ordering.
-pub fn col(name: &str) -> Expr {
-    Expr::col(Alias::new(name))
-}
-
-/// Conditions are plain sea-query conditions over column names.
-pub fn cond(e: impl IntoCondition) -> Condition {
-    e.into_condition()
 }
 
 // ----- describing models ------------------------------------------------------
@@ -896,16 +798,6 @@ where
     }
 }
 
-/// A shareable handle to an entity's operations.
-#[derive(Clone)]
-pub struct EntityHandle(pub Arc<dyn DynEntity>);
-
-impl std::fmt::Debug for EntityHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "EntityHandle({})", self.0.table())
-    }
-}
-
 /// Every gqlize model of an app, in order. The order is the order of the
 /// generated schema's model fields.
 #[derive(Default)]
@@ -1147,6 +1039,7 @@ impl Models {
             models,
             cache: self.cache.clone(),
         };
+        registry.attach_tables();
         if self.writable_foreign_keys {
             registry.writable_foreign_keys();
         }
@@ -1186,25 +1079,3 @@ fn identity(i: &sea_orm::Identity) -> Result<String, DefinitionError> {
         )),
     }
 }
-
-/// `item_id` → `itemId`; already camelCase names are kept.
-pub fn camel_case(s: &str) -> String {
-    let mut out = String::new();
-    let mut upper = false;
-    for (i, ch) in s.chars().enumerate() {
-        if ch == '_' {
-            upper = i > 0;
-            continue;
-        }
-        if upper {
-            out.extend(ch.to_uppercase());
-            upper = false;
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-#[allow(dead_code)]
-fn _type_is_used(_: &ColumnType) {}

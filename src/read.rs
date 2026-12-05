@@ -1,9 +1,11 @@
-//! Reads over the registry through SeaORM: lists (filter, order, page),
+//! Reads over the registry through the database adapter: lists (filter, order, page),
 //! counts, required-relationship filters, related rows. GraphQL-free: offsets
 //! and limits arrive decided (a projection turns cursors into them).
 
-use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, Query, SimpleExpr};
-use sea_orm::{Condition, DbBackend};
+use sea_query::Condition;
+use sea_query::{Alias, Expr, ExprTrait, Func, Query, SimpleExpr};
+
+use crate::adapter::{Backend, ColumnSpec, Stmt};
 use serde_json::{Map, Value};
 
 use crate::definition::RelationshipKind;
@@ -93,7 +95,7 @@ pub enum Deleted {
 /// The read side of the model layer.
 pub struct Reader<'a> {
     pub registry: &'a Registry,
-    pub backend: DbBackend,
+    pub backend: Backend,
     /// The read cache's `vary` for this caller. With `vary` configured, a
     /// reader without one does not use the cache.
     pub vary: Option<Value>,
@@ -107,7 +109,7 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(registry: &'a Registry, backend: DbBackend) -> Self {
+    pub fn new(registry: &'a Registry, backend: Backend) -> Self {
         Reader {
             registry,
             backend,
@@ -137,7 +139,7 @@ impl<'a> Reader<'a> {
         m.entity
             .as_ref()
             .map(|h| h.0.clone())
-            .ok_or_else(|| OrmError::msg(format!("model `{}` has no SeaORM entity", m.name)))
+            .ok_or_else(|| OrmError::msg(format!("model `{}` has no entity", m.name)))
     }
 
     /// The condition for a list: the client where, the extra condition, and
@@ -285,7 +287,7 @@ impl<'a> Reader<'a> {
         let cache = self.registry.cache.as_deref()?;
         // inside a transaction a read may see writes nobody else can yet,
         // except in a read-only RLS transaction (ormize's read wrap)
-        let txn_ok = matches!(db, Db::Conn(_)) || self.read_wrap;
+        let txn_ok = !db.in_transaction() || self.read_wrap;
         if !txn_ok || (cache.options.vary.is_some() && self.vary.is_none()) {
             return None;
         }
@@ -459,26 +461,17 @@ impl<'a> Reader<'a> {
         ])
         .into();
         let total = match self.backend {
-            DbBackend::Postgres => total.cast_as(Alias::new("BIGINT")),
-            DbBackend::MySql => total.cast_as(Alias::new("SIGNED")),
+            Backend::Postgres => total.cast_as(Alias::new("BIGINT")),
+            Backend::MySql => total.cast_as(Alias::new("SIGNED")),
             _ => total,
         };
         let select = Query::select()
-            .expr(total)
+            .expr_as(total, Alias::new("n"))
             .from(Alias::new(&m.table))
             .cond_where(condition)
             .to_owned();
-        let stmt = self.backend.build(&select);
         self.sent();
-        let row = match db {
-            Db::Conn(c) => sea_orm::ConnectionTrait::query_one_raw(c, stmt).await?,
-            Db::Txn(c) => sea_orm::ConnectionTrait::query_one_raw(c, stmt).await?,
-        };
-        let n = row
-            .map(|r| r.try_get_by_index::<i64>(0))
-            .transpose()?
-            .unwrap_or(0);
-        let n = u64::try_from(n).unwrap_or(0);
+        let n = crate::adapter::query_u64(db, self.backend.build(&select)).await?;
         if hooks && m.methods.hooks.contains_key("afterCount") {
             let mut v = Value::from(n);
             m.run_hooks(&["afterCount"], &mut v)?;
@@ -539,7 +532,7 @@ impl<'a> Reader<'a> {
                 .to_owned();
             let matched = SimpleExpr::SubQuery(
                 None,
-                Box::new(sea_orm::sea_query::SubQueryStatement::SelectStatement(sub)),
+                Box::new(sea_query::SubQueryStatement::SelectStatement(sub)),
             );
             let factor = if j.required {
                 matched
@@ -586,10 +579,10 @@ impl<'a> Reader<'a> {
             sub.column(Alias::new(&f.column));
         }
         match self.backend {
-            DbBackend::Sqlite => {
+            Backend::Sqlite => {
                 sub.expr_as(Expr::cust("COUNT(1) OVER()"), Alias::new("full_count"));
             }
-            DbBackend::Postgres => {
+            Backend::Postgres => {
                 sub.expr_as(Expr::cust("COUNT(*) OVER()"), Alias::new("full_count"));
             }
             _ => {}
@@ -602,9 +595,9 @@ impl<'a> Reader<'a> {
             sub.order_by(
                 Alias::new(c),
                 if *desc {
-                    sea_orm::sea_query::Order::Desc
+                    sea_query::Order::Desc
                 } else {
-                    sea_orm::sea_query::Order::Asc
+                    sea_query::Order::Asc
                 },
             );
         }
@@ -615,7 +608,7 @@ impl<'a> Reader<'a> {
             sub.offset(o);
         }
         let mut outer = Query::select();
-        outer.column((ralias.clone(), sea_orm::sea_query::Asterisk));
+        outer.column((ralias.clone(), sea_query::Asterisk));
         outer.from_subquery(sub, ralias.clone());
         let mut paths: Vec<(String, &Model)> = Vec::new();
         self.eager_joins(&mut outer, rm, &rm.name, "", includes, &mut paths)?;
@@ -623,52 +616,78 @@ impl<'a> Reader<'a> {
             outer.order_by(
                 (ralias.clone(), Alias::new(c)),
                 if *desc {
-                    sea_orm::sea_query::Order::Desc
+                    sea_query::Order::Desc
                 } else {
-                    sea_orm::sea_query::Order::Asc
+                    sea_query::Order::Asc
                 },
             );
         }
         // values inlined (escaped), as Sequelize sends them: a bound
         // parameter can change the plan, and the plan is the order
         let sql = match self.backend {
-            DbBackend::Postgres => outer.to_string(sea_orm::sea_query::PostgresQueryBuilder),
-            DbBackend::MySql => outer.to_string(sea_orm::sea_query::MysqlQueryBuilder),
-            _ => outer.to_string(sea_orm::sea_query::SqliteQueryBuilder),
+            Backend::Postgres => outer.to_string(sea_query::PostgresQueryBuilder),
+            Backend::MySql => outer.to_string(sea_query::MysqlQueryBuilder),
+            Backend::Sqlite => outer.to_string(sea_query::SqliteQueryBuilder),
         };
-        let stmt = sea_orm::Statement::from_string(self.backend, sql);
-        self.sent();
-        let results = match db {
-            Db::Conn(c) => sea_orm::ConnectionTrait::query_all_raw(c, stmt).await?,
-            Db::Txn(c) => sea_orm::ConnectionTrait::query_all_raw(c, stmt).await?,
-        };
+        // the result's columns: the root's (by column name), then every
+        // include's as `{path}.{column}`, typed as their entity types them
+        let root_cols = self.entity(rm)?.columns();
         let pk_col = rm
             .field(&rm.primary_key)
             .map(|f| f.column.clone())
             .unwrap_or_default();
+        let pk_spec = root_cols
+            .iter()
+            .find(|c| c.name == pk_col)
+            .cloned()
+            .ok_or_else(|| OrmError::msg(format!("`{}` has no key column", rm.name)))?;
+        let mut specs = vec![pk_spec];
+        let mut spans = Vec::with_capacity(paths.len());
+        for (path, m) in &paths {
+            let cols = self.entity(m)?.columns();
+            let prefix = format!("{}.", path.replace("->", "."));
+            let start = specs.len();
+            let pk = m.field(&m.primary_key).map(|f| f.column.clone());
+            let pk_at = cols
+                .iter()
+                .position(|c| Some(&c.name) == pk.as_ref())
+                .map(|i| start + i);
+            specs.extend(
+                cols.iter()
+                    .map(|c| ColumnSpec::new(format!("{prefix}{}", c.name), c.ty.clone())),
+            );
+            spans.push((start, cols, pk_at));
+        }
+        self.sent();
+        let results = db.query(Stmt::raw(sql), &specs).await?;
         let mut out = Vec::with_capacity(results.len());
-        for r in &results {
+        for mut r in results {
             // the key as its column holds it (INTEGER is 32-bit on Postgres
             // and MySQL)
-            let root_key = r
-                .try_get::<i32>("", &pk_col)
-                .map(Value::from)
-                .or_else(|_| r.try_get::<i64>("", &pk_col).map(Value::from))
-                .or_else(|_| r.try_get::<u32>("", &pk_col).map(Value::from))
-                .or_else(|_| r.try_get::<u64>("", &pk_col).map(Value::from))
-                .or_else(|_| r.try_get::<String>("", &pk_col).map(Value::from))
-                .or_else(|_| {
-                    r.try_get::<sea_orm::prelude::Uuid>("", &pk_col)
-                        .map(|u| Value::from(u.to_string()))
-                })
-                .unwrap_or(Value::Null);
+            let root_key = crate::convert::from_db_value(std::mem::replace(
+                &mut r[0],
+                sea_query::Value::String(None),
+            ));
             let mut rows = Vec::with_capacity(paths.len());
-            for (path, m) in &paths {
-                let prefix = format!("{}.", path.replace("->", "."));
-                let row = self
-                    .entity(m)?
-                    .decode_prefixed(r, &prefix)?
-                    .map(|row| to_fields(m, row, self.backend));
+            for ((path, m), (start, cols, pk_at)) in paths.iter().zip(&spans) {
+                // a LEFT JOIN miss: the primary key is NULL
+                let miss = pk_at.is_some_and(|i| crate::adapter::is_null(&r[i]));
+                let row = if miss {
+                    None
+                } else {
+                    let raw: Map<String, Value> = cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let v = std::mem::replace(
+                                &mut r[start + i],
+                                sea_query::Value::String(None),
+                            );
+                            (c.name.clone(), crate::convert::from_db_value(v))
+                        })
+                        .collect();
+                    Some(to_fields(m, raw, self.backend))
+                };
                 rows.push((path.clone(), row));
             }
             out.push(EagerRow { root_key, rows });
@@ -680,7 +699,7 @@ impl<'a> Reader<'a> {
     /// each include's path (`author->books`) with its model.
     fn eager_joins<'m>(
         &'m self,
-        select: &mut sea_orm::sea_query::SelectStatement,
+        select: &mut sea_query::SelectStatement,
         parent: &'m Model,
         parent_alias: &str,
         prefix: &str,
@@ -736,9 +755,9 @@ impl<'a> Reader<'a> {
                 }
             }
             let join = if inc.required {
-                sea_orm::sea_query::JoinType::InnerJoin
+                sea_query::JoinType::InnerJoin
             } else {
-                sea_orm::sea_query::JoinType::LeftJoin
+                sea_query::JoinType::LeftJoin
             };
             select.join_as(join, Alias::new(&target.table), Alias::new(&path), on);
             let dotted = path.replace("->", ".");
@@ -986,7 +1005,7 @@ fn link_condition(
     ))
 }
 
-fn value_expr(value: &Value) -> sea_orm::sea_query::SimpleExpr {
+fn value_expr(value: &Value) -> sea_query::SimpleExpr {
     match value {
         Value::Number(n) => n
             .as_i64()
@@ -1001,7 +1020,7 @@ fn value_expr(value: &Value) -> sea_orm::sea_query::SimpleExpr {
 /// A column-keyed row read from the database → a field-keyed row, each
 /// value typed as `backend`'s JS driver returns it
 /// ([`crate::convert::driver_value`]).
-pub fn to_fields(m: &Model, mut row: Map<String, Value>, backend: DbBackend) -> Row {
+pub fn to_fields(m: &Model, mut row: Map<String, Value>, backend: Backend) -> Row {
     let mut out = Row::new();
     for f in m.fields.values() {
         let v = row.remove(&f.column).unwrap_or(Value::Null);
@@ -1037,7 +1056,7 @@ pub struct BatchLink {
 impl BatchLink {
     /// `target_column IN (values)`.
     pub fn condition(&self, values: &[Value]) -> Condition {
-        let vals: Vec<sea_orm::sea_query::SimpleExpr> = values
+        let vals: Vec<sea_query::SimpleExpr> = values
             .iter()
             .map(|v| match v {
                 Value::Number(n) => n

@@ -1,12 +1,14 @@
-//! Portable `where` trees → a SeaORM `Condition` over column names, with
+//! Portable `where` trees → a sea-query `Condition` over column names, with
 //! the Sequelize adapter's operator semantics (`docs/gqlize-spec/filters.md`
 //! in gqlize-rs). Ids in the tree are raw keys: a projection (gqlize)
 //! decodes its global ids before handing the tree over.
 
 use std::cell::Cell;
 
-use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query, SimpleExpr};
-use sea_orm::{Condition, DbBackend};
+use sea_query::Condition;
+use sea_query::{Alias, Expr, ExprTrait, Query, SimpleExpr};
+
+use crate::adapter::Backend;
 use serde_json::{Map, Value};
 
 use crate::definition::RelationshipKind;
@@ -17,7 +19,7 @@ use crate::OrmError as Error;
 /// Filter context: the database the condition runs on, and the registry
 /// relationship quantifiers resolve against.
 pub struct FilterCtx<'a> {
-    pub backend: DbBackend,
+    pub backend: Backend,
     /// Needed for relationship quantifiers (scope filters only).
     pub registry: Option<&'a Registry>,
     /// Subquery alias counter (`_q0`, `_q1`, ...).
@@ -28,7 +30,7 @@ pub struct FilterCtx<'a> {
 }
 
 impl<'a> FilterCtx<'a> {
-    pub fn new(backend: DbBackend, registry: Option<&'a Registry>) -> Self {
+    pub fn new(backend: Backend, registry: Option<&'a Registry>) -> Self {
         FilterCtx {
             backend,
             registry,
@@ -346,13 +348,13 @@ fn typed(meta: &crate::model::FieldMeta, v: &Value) -> Value {
 /// `Expr::cust_with_exprs` with `$1`, `$2`, ... in any backend: Postgres
 /// numbers its placeholders, SQLite and MySQL take `?` in order.
 fn custom<T: Into<String>, I: IntoIterator<Item = SimpleExpr>>(
-    backend: DbBackend,
+    backend: Backend,
     tpl: T,
     exprs: I,
 ) -> SimpleExpr {
     let tpl: String = tpl.into();
     let exprs: Vec<SimpleExpr> = exprs.into_iter().collect();
-    if backend == DbBackend::Postgres {
+    if backend == Backend::Postgres {
         return Expr::cust_with_exprs(tpl, exprs);
     }
     // `$n` → `?`, with the expressions reordered to match
@@ -386,7 +388,7 @@ fn json_to_expr(v: &Value) -> SimpleExpr {
         return Expr::cust(sql_literal(lit));
     }
     match v {
-        Value::Null => Expr::value(sea_orm::Value::String(None)),
+        Value::Null => Expr::value(sea_query::Value::String(None)),
         Value::Bool(b) => Expr::value(*b),
         Value::Number(n) => match n.as_i64() {
             Some(i) => Expr::value(i),
@@ -478,7 +480,7 @@ fn operator(
         "notLike" => c().not_like(text()),
         "iLike" | "notILike" => {
             let pattern = text();
-            let e = if cx.backend == DbBackend::Postgres {
+            let e = if cx.backend == Backend::Postgres {
                 custom(
                     cx.backend,
                     format!(
@@ -527,7 +529,7 @@ fn operator(
         }
         "contains" | "contained" | "overlap" | "adjacent" | "strictLeft" | "strictRight"
         | "noExtendRight" | "noExtendLeft" | "regexp" | "notRegexp" | "iRegexp" | "notIRegexp" => {
-            if cx.backend != DbBackend::Postgres {
+            if cx.backend != Backend::Postgres {
                 return Err(Error::msg(format!(
                     "gqlize: the \"{op}\" operator requires the postgres dialect"
                 )));

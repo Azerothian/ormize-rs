@@ -1,10 +1,12 @@
 //! The mutation engine: ormize's `processCreate` / `processUpdate` /
 //! `processDelete` / `processRestore` / `processSelect` and relationship
-//! mutations, through SeaORM. The rules are numbered as in gqlize-rs's
+//! mutations, through the database adapter. The rules are numbered as in gqlize-rs's
 //! `docs/gqlize-spec/mutations.md`.
 
-use sea_orm::sea_query::{Alias, Expr, ExprTrait};
-use sea_orm::{Condition, DatabaseConnection, DbBackend, TransactionTrait};
+use sea_query::Condition;
+use sea_query::{Alias, Expr, ExprTrait};
+
+use crate::adapter::{Backend, Connection, Transaction};
 use serde_json::{Map, Value};
 
 use crate::csv::upload::{in_file, resolve_tokens};
@@ -66,8 +68,8 @@ pub struct MutationArgs {
 /// The write side of the model layer.
 pub struct Writer<'a> {
     pub registry: &'a Registry,
-    pub backend: DbBackend,
-    pub conn: &'a DatabaseConnection,
+    pub backend: Backend,
+    pub conn: &'a dyn Connection,
     pub keys: &'a dyn KeyTranslator,
     /// The request's row-level scope (`permission.scope`), if any.
     pub scope: Option<&'a ScopeCx>,
@@ -155,7 +157,7 @@ impl<'a> Writer<'a> {
 
     /// One entry's transaction: a savepoint inside the request's RLS
     /// transaction when there is one.
-    async fn begin(&self) -> Result<sea_orm::DatabaseTransaction, OrmError> {
+    async fn begin(&self) -> Result<Box<dyn Transaction>, OrmError> {
         match self.scope.and_then(|s| s.txn.as_ref()) {
             Some(t) => Ok(t.begin().await?),
             None => Ok(self.conn.begin().await?),
@@ -319,7 +321,7 @@ impl<'a> Writer<'a> {
         let mut out = Vec::new();
         for input in &args.create {
             let txn = self.begin().await?;
-            let r = self.create(Db::Txn(&txn), model, input).await;
+            let r = self.create(txn.connection(), model, input).await;
             match r {
                 Ok(row) => {
                     txn.commit().await?;
@@ -357,7 +359,7 @@ impl<'a> Writer<'a> {
         ] {
             for entry in list {
                 let txn = self.begin().await?;
-                let db = Db::Txn(&txn);
+                let db = txn.connection();
                 let r = match op {
                     0 => self.update(db, model, entry).await,
                     1 => self.delete(db, model, Some(entry)).await,
@@ -437,7 +439,7 @@ impl<'a> Writer<'a> {
         let txn = self.begin().await.map_err(plain)?;
         let mut written = Vec::new();
         for (row, args) in rows {
-            let r = match self.csv_write(Db::Txn(&txn), model, op, args).await {
+            let r = match self.csv_write(txn.connection(), model, op, args).await {
                 Ok(r) => r,
                 Err(e) => {
                     txn.rollback().await.ok();
@@ -454,7 +456,7 @@ impl<'a> Writer<'a> {
             }
             written.extend(r);
         }
-        txn.commit().await.map_err(|e| plain(e.into()))?;
+        txn.commit().await.map_err(plain)?;
         self.invalidate_cache(&[model]).await;
         if m.methods.after.is_none() {
             return Ok(written);
@@ -517,7 +519,7 @@ impl<'a> Writer<'a> {
                             .map_err(|e| crate::csv::upload::at_row(e, row))?,
                     };
                     let written = writer
-                        .csv_write(Db::Txn(&txn), &file.model, file.op, &args)
+                        .csv_write(txn.connection(), &file.model, file.op, &args)
                         .await
                         .map_err(|e| CsvError::row_failed(row, &e))?;
                     if file.op == CsvOperation::Update && written.is_empty() {
@@ -558,7 +560,7 @@ impl<'a> Writer<'a> {
                 results[i].extend(written);
             }
         }
-        txn.commit().await.map_err(|e| plain(e.into()))?;
+        txn.commit().await.map_err(plain)?;
         let models: Vec<&str> = files.iter().map(|f| f.model.as_str()).collect();
         self.invalidate_cache(&models).await;
         // the same `after` a model field's CSV rows get, per model
@@ -663,7 +665,7 @@ impl<'a> Writer<'a> {
             return any;
         }
         let pk = &m.field(&m.primary_key).expect("pk").column;
-        let vals: Vec<sea_orm::sea_query::SimpleExpr> = rows
+        let vals: Vec<sea_query::SimpleExpr> = rows
             .iter()
             .map(|r| json_expr(r.get(&m.primary_key).unwrap_or(&Value::Null)))
             .collect();
@@ -1173,9 +1175,10 @@ impl<'a> Writer<'a> {
             .join
             .as_ref()
             .ok_or_else(|| OrmError::msg(format!("`{}` has no join table", assoc.name)))?;
-        let e = j.entity.as_ref().ok_or_else(|| {
-            OrmError::msg(format!("join table `{}` has no SeaORM entity", j.table))
-        })?;
+        let e = j
+            .entity
+            .as_ref()
+            .ok_or_else(|| OrmError::msg(format!("join table `{}` has no entity", j.table)))?;
         Ok((e.0.clone(), None))
     }
 
@@ -1868,7 +1871,7 @@ fn same(current: Option<&Value>, new: &Value, m: &Model, field: &str) -> bool {
     }
 }
 
-fn json_expr(v: &Value) -> sea_orm::sea_query::SimpleExpr {
+fn json_expr(v: &Value) -> sea_query::SimpleExpr {
     match v {
         Value::Number(n) => n
             .as_i64()

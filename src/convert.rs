@@ -1,12 +1,14 @@
-//! SeaORM column types and values ↔ gqlize data types and JSON.
+//! Column types and values (sea-query's, which every adapter speaks) ↔
+//! gqlize data types and JSON.
 
-use sea_orm::sea_query::{ColumnType, StringLen};
-use sea_orm::{DbErr, Value as DbValue};
+use sea_query::{ColumnType, StringLen, Value as DbValue};
 use serde_json::Value;
 
+use crate::adapter::Backend;
 use crate::definition::DataType;
+use crate::OrmError;
 
-/// The gqlize (Sequelize) data type a SeaORM column type corresponds to. It
+/// The gqlize (Sequelize) data type a column type corresponds to. It
 /// decides the GraphQL type exactly as the Sequelize adapter's mapper would.
 pub fn data_type(t: &ColumnType) -> DataType {
     let named = DataType::new;
@@ -54,12 +56,12 @@ pub fn data_type(t: &ColumnType) -> DataType {
     }
 }
 
-fn bad(t: &ColumnType, v: &Value) -> DbErr {
-    DbErr::Type(format!("cannot store {v} in a {t:?} column"))
+fn bad(t: &ColumnType, v: &Value) -> OrmError {
+    OrmError::msg(format!("cannot store {v} in a {t:?} column"))
 }
 
-/// A JSON value as the SeaORM value a column of type `t` takes.
-pub fn to_db_value(t: &ColumnType, v: &Value) -> Result<DbValue, DbErr> {
+/// A JSON value as the value a column of type `t` takes.
+pub fn to_db_value(t: &ColumnType, v: &Value) -> Result<DbValue, OrmError> {
     let null = v.is_null();
     let int = || {
         v.as_i64()
@@ -271,8 +273,8 @@ pub fn from_db_value(v: DbValue) -> Value {
 /// - MySQL (`mysql2`, Sequelize's defaults): DECIMAL is text with its scale,
 ///   BIGINT a JS number;
 /// - Postgres (`pg`): DECIMAL and BIGINT are text, exact.
-pub fn driver_value(backend: sea_orm::DbBackend, data_type: &str, v: Value) -> Value {
-    use sea_orm::DatabaseBackend::*;
+pub fn driver_value(backend: Backend, data_type: &str, v: Value) -> Value {
+    use Backend::*;
     match (backend, data_type, v) {
         (Sqlite, "DECIMAL", Value::String(s)) => match s.parse::<f64>() {
             Ok(f) => crate::js_number(f),
@@ -284,5 +286,63 @@ pub fn driver_value(backend: sea_orm::DbBackend, data_type: &str, v: Value) -> V
         },
         (Postgres, "BIGINT", Value::Number(n)) => Value::String(n.to_string()),
         (_, _, v) => v,
+    }
+}
+
+/// The column type a gqlize (Sequelize) data type is stored as: the inverse
+/// of [`data_type`], for models without a typed entity.
+pub fn column_type(t: &DataType) -> ColumnType {
+    let arg = |i: usize| t.args.get(i).and_then(Value::as_u64).map(|n| n as u32);
+    match t.name.to_ascii_uppercase().as_str() {
+        "CHAR" => ColumnType::Char(arg(0)),
+        "STRING" | "CITEXT" => match arg(0) {
+            Some(n) => ColumnType::String(StringLen::N(n)),
+            None => ColumnType::String(StringLen::None),
+        },
+        "TEXT" | "TSVECTOR" => ColumnType::Text,
+        "TINYINT" => ColumnType::TinyInteger,
+        "SMALLINT" => ColumnType::SmallInteger,
+        "INTEGER" | "MEDIUMINT" => ColumnType::Integer,
+        "BIGINT" => ColumnType::BigInteger,
+        "FLOAT" | "REAL" => ColumnType::Float,
+        "DOUBLE" => ColumnType::Double,
+        "DECIMAL" | "NUMERIC" => ColumnType::Decimal(match (arg(0), arg(1)) {
+            (Some(p), Some(s)) => Some((p, s)),
+            _ => None,
+        }),
+        "DATE" => ColumnType::DateTime,
+        "DATEONLY" => ColumnType::Date,
+        "TIME" => ColumnType::Time,
+        "BOOLEAN" => ColumnType::Boolean,
+        "JSON" | "JSONB" => ColumnType::Json,
+        "UUID" | "UUIDV1" | "UUIDV4" => ColumnType::Uuid,
+        "BLOB" => ColumnType::Blob,
+        _ => ColumnType::Text,
+    }
+}
+
+/// SQL `NULL` as a value of column type `t`.
+pub fn null_of(t: &ColumnType) -> DbValue {
+    match t {
+        ColumnType::Boolean => DbValue::Bool(None),
+        ColumnType::TinyInteger => DbValue::TinyInt(None),
+        ColumnType::SmallInteger => DbValue::SmallInt(None),
+        ColumnType::Integer => DbValue::Int(None),
+        ColumnType::BigInteger => DbValue::BigInt(None),
+        ColumnType::TinyUnsigned => DbValue::TinyUnsigned(None),
+        ColumnType::SmallUnsigned => DbValue::SmallUnsigned(None),
+        ColumnType::Unsigned => DbValue::Unsigned(None),
+        ColumnType::BigUnsigned => DbValue::BigUnsigned(None),
+        ColumnType::Float => DbValue::Float(None),
+        ColumnType::Double => DbValue::Double(None),
+        ColumnType::Decimal(_) | ColumnType::Money(_) => DbValue::Decimal(None),
+        ColumnType::Json | ColumnType::JsonBinary => DbValue::Json(None),
+        ColumnType::Uuid => DbValue::Uuid(None),
+        ColumnType::DateTime | ColumnType::Timestamp => DbValue::ChronoDateTime(None),
+        ColumnType::TimestampWithTimeZone => DbValue::ChronoDateTimeUtc(None),
+        ColumnType::Date => DbValue::ChronoDate(None),
+        ColumnType::Time => DbValue::ChronoTime(None),
+        ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob => DbValue::Bytes(None),
+        _ => DbValue::String(None),
     }
 }

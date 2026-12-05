@@ -1,21 +1,27 @@
 //! # ormize
 //!
 //! A Rust port of [gqlize](https://github.com/Azerothian/gqlize)'s ormize:
-//! the GraphQL-free model layer over [SeaORM](https://www.sea-ql.org/SeaORM/).
+//! the GraphQL-free model layer, over a pluggable database adapter.
 //!
-//! - [`entity`]: SeaORM entities described as gqlize models (Rust-first), and
-//!   the type-erased operations the engine runs through SeaORM's query API.
+//! - [`adapter`]: where statements run. [SeaORM](https://www.sea-ql.org/SeaORM/)
+//!   (feature `sea-orm`, default) or [Diesel](https://diesel.rs/) (feature
+//!   `diesel`); every statement is built with sea-query.
+//! - [`entity`]: the type-erased operations the engine runs, and SeaORM
+//!   entities described as gqlize models (Rust-first).
+//! - [`table`]: a model run from its metadata alone, on any adapter
+//!   (gqlize `Definition`s, Diesel tables).
 //! - [`definition`]: gqlize's `Definition` format (serde), for definitions
 //!   kept as data and for the conformance fixtures.
 //! - [`model`]: the resolved registry every projection is built from.
-//! - [`filter`]: portable `where` trees → SeaORM conditions.
-//! - [`convert`]: SeaORM column types and values ↔ gqlize types and JSON.
+//! - [`filter`]: portable `where` trees → sea-query conditions.
+//! - [`convert`]: column types and values ↔ gqlize types and JSON.
 //! - [`rls`]: Postgres row-level security policies, their DDL, and the
 //!   per-transaction settings.
 //!
 //! Projections ([gqlize](https://github.com/Azerothian/gqlize-rs) for GraphQL) sit on top and own their wire
 //! concerns: global ids, cursors, the schema.
 
+pub mod adapter;
 pub mod cache;
 pub mod convert;
 pub mod csv;
@@ -27,9 +33,11 @@ pub mod permission;
 pub mod read;
 pub mod rls;
 pub mod scope;
+pub mod table;
 pub mod write;
 
 pub use definition::Definition;
+#[cfg(feature = "sea-orm")]
 pub use entity::{model as describe, Models};
 pub use model::{DefinitionError, Registry};
 
@@ -67,42 +75,6 @@ impl std::fmt::Display for OrmError {
 }
 
 impl std::error::Error for OrmError {}
-
-impl From<sea_orm::DbErr> for OrmError {
-    fn from(e: sea_orm::DbErr) -> Self {
-        OrmError::msg(db_error_message(&e))
-    }
-}
-
-/// A database error as Sequelize words it on SQLite (`docs/gqlize-spec`).
-fn db_error_message(e: &sea_orm::DbErr) -> String {
-    let raw = e.to_string();
-    if raw.contains("FOREIGN KEY constraint failed") {
-        "SQLITE_CONSTRAINT: FOREIGN KEY constraint failed".into()
-    } else if raw.contains("UNIQUE constraint failed")
-        || raw.contains("NOT NULL constraint failed")
-        || raw.contains("constraint failed")
-        || raw.contains("violates unique constraint")
-        || raw.contains("Duplicate entry")
-    {
-        "Validation error".into()
-    } else {
-        // the database's own words, as Sequelize reports them
-        database_message(e).unwrap_or(raw)
-    }
-}
-
-/// The message the database itself sent, without SeaORM's wrapping.
-fn database_message(e: &sea_orm::DbErr) -> Option<String> {
-    let runtime = match e {
-        sea_orm::DbErr::Query(r) | sea_orm::DbErr::Exec(r) | sea_orm::DbErr::Conn(r) => r,
-        _ => return None,
-    };
-    match runtime {
-        sea_orm::RuntimeErr::SqlxError(s) => s.as_database_error().map(|d| d.message().to_string()),
-        _ => None,
-    }
-}
 
 /// A JSON number the way `JSON.stringify` writes it: integral values without a
 /// fraction.

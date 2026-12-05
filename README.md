@@ -1,15 +1,23 @@
 # ormize-rs
 
 A Rust port of [gqlize](https://github.com/Azerothian/gqlize)'s ormize: the
-GraphQL-free model layer, over [SeaORM](https://www.sea-ql.org/SeaORM/).
+GraphQL-free model layer, over a pluggable database adapter:
+[SeaORM](https://www.sea-ql.org/SeaORM/) or [Diesel](https://diesel.rs/).
 
+- **Adapters.** Every statement is built with sea-query and run by an
+  adapter (`ormize::adapter::Connection`): `adapter::sea_orm::pool(conn)`
+  (feature `sea-orm`, default) or `adapter::diesel::connect::<C>(url)`
+  (feature `diesel`, an r2d2 pool driven on `spawn_blocking`). Transactions
+  nest as savepoints on both.
 - **Models.** Rust-first SeaORM entities described as gqlize models
-  (`describe::<Entity>("Name")`, `Models` builder), or gqlize `Definition`s
-  kept as data. Associations (`belongsTo`, `hasOne`, `hasMany`,
+  (`describe::<Entity>("Name")`, `Models` builder; SeaORM adapter only),
+  Diesel tables (`adapter::diesel::model::<table>("Name")`, a `Definition`),
+  or gqlize `Definition`s kept as data. Models without a SeaORM entity run
+  from their metadata (`table::TableEntity`) on any adapter. Associations (`belongsTo`, `hasOne`, `hasMany`,
   `belongsToMany`), soft delete, hooks (model and global), methods.
 - **Reads and writes.** Portable `where` trees, ordering, paging, counts,
   includes, and gqlize's relationship verbs on create / update / delete, all
-  as SeaORM queries. SQLite, Postgres and MySQL.
+  on either adapter. SQLite, Postgres and MySQL.
 - **Permissions and scopes.** Role-based permissions and row scopes, checked
   in Rust; **Postgres row-level security** policies, their DDL
   (`rls::generate_rls_sql`) and per-transaction settings.
@@ -32,8 +40,13 @@ conformance suite.
 ## Commands
 
 ```sh
-cargo test                       # SQLite
-cargo test --features postgres,mysql
+cargo test                       # SeaORM, SQLite
+cargo test --features diesel     # both adapters, and that they agree
+cargo test --no-default-features --features diesel,sqlite   # Diesel alone
+# both adapters against real servers (two empty databases each):
+ORMIZE_PG_A=postgres://.../a ORMIZE_PG_B=postgres://.../b \
+ORMIZE_MYSQL_A=mysql://.../a ORMIZE_MYSQL_B=mysql://.../b \
+  cargo test --all-features --test adapters
 cargo clippy --all-targets --all-features -- -D warnings
 GQLIZE_SRC=/path/to/gqlize tests/rls/regen.sh tests/rls/fixtures/<name>.json
 ```

@@ -1,6 +1,6 @@
 [package]
 name = "ormize"
-description = "A Rust port of gqlize's ormize: gqlize-style models over SeaORM entities, with filters, reads, writes, permissions, scopes, Postgres row-level security, hooks, CSV import and a read cache. No GraphQL."
+description = "A Rust port of gqlize's ormize: gqlize-style models with filters, reads, writes, permissions, scopes, Postgres row-level security, hooks, CSV import and a read cache, over a pluggable database adapter (SeaORM or Diesel). No GraphQL."
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
@@ -9,13 +9,30 @@ repository = "https://github.com/Azerothian/ormize-rs"
 publish = false
 
 [features]
-default = ["sqlite"]
-sqlite = ["sea-orm/sqlx-sqlite"]
-postgres = ["sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls"]
-mysql = ["sea-orm/sqlx-mysql", "sea-orm/runtime-tokio-rustls"]
+default = ["sea-orm", "sqlite"]
+# adapters
+sea-orm = ["dep:sea-orm"]
+diesel = [
+    "dep:diesel",
+    "dep:bigdecimal",
+    "diesel/r2d2",
+    "diesel/chrono",
+    "diesel/serde_json",
+    "diesel/uuid",
+    "diesel/numeric",
+    "diesel/32-column-tables",
+    "tokio/rt",
+]
+# databases, for whichever adapters are on
+sqlite = ["sea-orm?/sqlx-sqlite", "diesel?/sqlite"]
+postgres = ["sea-orm?/sqlx-postgres", "sea-orm?/runtime-tokio-rustls", "diesel?/postgres"]
+mysql = ["sea-orm?/sqlx-mysql", "sea-orm?/runtime-tokio-rustls", "diesel?/mysql"]
 
 [dependencies]
-sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros", "with-json", "with-chrono", "with-rust_decimal", "with-uuid"] }
+sea-query = { version = "~1.0.0", default-features = false, features = ["thread-safe", "backend-mysql", "backend-postgres", "backend-sqlite", "with-json", "with-chrono", "with-rust_decimal", "with-uuid"] }
+sea-orm = { version = "2.0.4", optional = true, default-features = false, features = ["runtime-tokio", "macros", "with-json", "with-chrono", "with-rust_decimal", "with-uuid"] }
+diesel = { version = "2", optional = true, default-features = false }
+bigdecimal = { version = "0.4", optional = true }
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

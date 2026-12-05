@@ -248,6 +248,10 @@ impl Definition {
 pub struct FieldDefinition {
     #[serde(rename = "type")]
     pub data_type: DataType,
+    /// The column the attribute is stored in (Sequelize's `field`); the
+    /// attribute's own name when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
     #[serde(default)]
     pub allow_null: Option<bool>,
     #[serde(default)]
