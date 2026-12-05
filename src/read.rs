@@ -2,7 +2,7 @@
 //! counts, required-relationship filters, related rows. GraphQL-free: offsets
 //! and limits arrive decided (a projection turns cursors into them).
 
-use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, Query, SimpleExpr};
 use sea_orm::{Condition, DbBackend};
 use serde_json::{Map, Value};
 
@@ -25,6 +25,19 @@ pub struct Required {
     pub nested: Vec<Required>,
     /// Soft-deleted target rows (the include's `deleted`).
     pub deleted: Deleted,
+}
+
+/// A relationship a find JOINs (Sequelize `include`), for
+/// [`Reader::count_join_rows`].
+#[derive(Debug, Clone, Default)]
+pub struct JoinCount {
+    pub rel: String,
+    /// An INNER join (parents without a match drop out); else LEFT.
+    pub required: bool,
+    pub where_: Option<Value>,
+    pub deleted: Deleted,
+    /// The target's own joined relationships.
+    pub children: Vec<JoinCount>,
 }
 
 /// One list read.
@@ -315,7 +328,10 @@ impl<'a> Reader<'a> {
             offset: q.offset,
         };
         let rows = self.entity(m)?.find(db, find).await?;
-        Ok(rows.into_iter().map(|r| to_fields(m, r)).collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| to_fields(m, r, self.backend))
+            .collect())
     }
 
     /// A count: `beforeCount` (it sees `{where}`), the query, `afterCount`
@@ -357,6 +373,130 @@ impl<'a> Reader<'a> {
             return Ok(v.as_u64().unwrap_or(n));
         }
         Ok(n)
+    }
+
+    /// Sequelize's `count` over a find's JOINed includes: one per join row
+    /// (no `DISTINCT`), so a parent with three related rows counts three, a
+    /// LEFT-joined parent with none counts one and an INNER-joined one zero.
+    /// Hooks as in [`Reader::count`]. Without joins it is that count.
+    pub async fn count_join_rows(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        q: &ListQuery,
+        joins: &[JoinCount],
+    ) -> Result<u64, OrmError> {
+        if joins.is_empty() {
+            return self.count(db, model, q).await;
+        }
+        let m = self.model(model)?;
+        let hooks = !q.no_count_hooks;
+        let mut where_ = q.where_.clone();
+        if hooks && m.methods.hooks.contains_key("beforeCount") {
+            let mut v = serde_json::json!({ "where": where_ });
+            m.run_hooks(&["beforeCount"], &mut v)?;
+            where_ = v.get("where").cloned().filter(|w| !w.is_null());
+        }
+        let condition =
+            self.condition_deleted(m, where_.as_ref(), &q.required, q.extra.as_ref(), q.deleted)?;
+        let rows = self.join_rows(m, joins)?;
+        let total: SimpleExpr = Func::coalesce([
+            SimpleExpr::from(Func::sum(rows)),
+            SimpleExpr::from(Expr::val(0)),
+        ])
+        .into();
+        let total = match self.backend {
+            DbBackend::Postgres => total.cast_as(Alias::new("BIGINT")),
+            DbBackend::MySql => total.cast_as(Alias::new("SIGNED")),
+            _ => total,
+        };
+        let select = Query::select()
+            .expr(total)
+            .from(Alias::new(&m.table))
+            .cond_where(condition)
+            .to_owned();
+        let stmt = self.backend.build(&select);
+        let row = match db {
+            Db::Conn(c) => sea_orm::ConnectionTrait::query_one_raw(c, stmt).await?,
+            Db::Txn(c) => sea_orm::ConnectionTrait::query_one_raw(c, stmt).await?,
+        };
+        let n = row
+            .map(|r| r.try_get_by_index::<i64>(0))
+            .transpose()?
+            .unwrap_or(0);
+        let n = u64::try_from(n).unwrap_or(0);
+        if hooks && m.methods.hooks.contains_key("afterCount") {
+            let mut v = Value::from(n);
+            m.run_hooks(&["afterCount"], &mut v)?;
+            return Ok(v.as_u64().unwrap_or(n));
+        }
+        Ok(n)
+    }
+
+    /// The join rows one row of `parent` (the enclosing query's table) makes
+    /// with `joins`: the product, over each join, of its matching rows' own
+    /// join rows (at least one for a LEFT join).
+    fn join_rows(&self, parent: &Model, joins: &[JoinCount]) -> Result<SimpleExpr, OrmError> {
+        let mut product: SimpleExpr = Expr::val(1);
+        for j in joins {
+            let assoc = parent.associations.get(&j.rel).ok_or_else(|| {
+                OrmError::msg(format!("`{}` has no relationship `{}`", parent.name, j.rel))
+            })?;
+            let target = self.model(&assoc.target)?;
+            let ptab = Alias::new(&parent.table);
+            let ttab = Alias::new(&target.table);
+            let column = |m: &Model, field: &str| {
+                m.field(field)
+                    .map(|f| f.column.clone())
+                    .ok_or_else(|| OrmError::msg(format!("`{}` has no field `{field}`", m.name)))
+            };
+            let link: SimpleExpr = if assoc.is_btm() {
+                let (table, fk, other) = assoc.join_columns(self.registry).ok_or_else(|| {
+                    OrmError::msg(format!("`{}.{}` has no join table", parent.name, j.rel))
+                })?;
+                let tk = assoc.target_key.as_deref().unwrap_or(&target.primary_key);
+                let sub = Query::select()
+                    .column(Alias::new(&other))
+                    .from(Alias::new(&table))
+                    .and_where(
+                        Expr::col((Alias::new(&table), Alias::new(&fk)))
+                            .equals((ptab.clone(), Alias::new(column(parent, &assoc.source_key)?))),
+                    )
+                    .to_owned();
+                Expr::col((ttab.clone(), Alias::new(column(target, tk)?))).in_subquery(sub)
+            } else {
+                let (tfield, pfield) = match assoc.kind {
+                    RelationshipKind::BelongsTo => (&assoc.source_key, &assoc.foreign_key),
+                    _ => (&assoc.foreign_key, &assoc.source_key),
+                };
+                Expr::col((ttab.clone(), Alias::new(column(target, tfield)?)))
+                    .equals((ptab.clone(), Alias::new(column(parent, pfield)?)))
+            };
+            let condition =
+                self.condition_deleted(target, j.where_.as_ref(), &[], None, j.deleted)?;
+            let inner = self.join_rows(target, &j.children)?;
+            let sub = Query::select()
+                .expr(Func::coalesce([
+                    SimpleExpr::from(Func::sum(inner)),
+                    SimpleExpr::from(Expr::val(0)),
+                ]))
+                .from(ttab)
+                .cond_where(condition.add(link))
+                .to_owned();
+            let matched = SimpleExpr::SubQuery(
+                None,
+                Box::new(sea_orm::sea_query::SubQueryStatement::SelectStatement(sub)),
+            );
+            let factor = if j.required {
+                matched
+            } else {
+                Expr::case(matched.clone().gt(0), matched)
+                    .finally(Expr::val(1))
+                    .into()
+            };
+            product = product.mul(factor);
+        }
+        Ok(product)
     }
 
     /// The condition linking `parent`'s relationship `rel` to one parent row:
@@ -424,6 +564,26 @@ impl<'a> Reader<'a> {
         Ok(Some(
             Condition::all().add(Expr::col(Alias::new(target_col)).eq(v)),
         ))
+    }
+
+    /// How to load a relationship for many parents in one query: the
+    /// parent's field holding the link value and the target's field it
+    /// matches. `None` for `belongsToMany` (linked through a join table).
+    pub fn batch_link(&self, parent: &Model, rel: &str) -> Option<BatchLink> {
+        let assoc = parent.associations.get(rel)?;
+        if assoc.is_btm() {
+            return None;
+        }
+        let target = self.model(&assoc.target).ok()?;
+        let (target_field, parent_field) = match assoc.kind {
+            RelationshipKind::BelongsTo => (&assoc.source_key, &assoc.foreign_key),
+            _ => (&assoc.foreign_key, &assoc.source_key),
+        };
+        Some(BatchLink {
+            target_column: target.field(target_field)?.column.clone(),
+            target_field: target_field.clone(),
+            parent_field: parent_field.clone(),
+        })
     }
 
     /// Find one row by primary key value (soft-deleted rows per `deleted`).
@@ -583,12 +743,16 @@ fn value_expr(value: &Value) -> sea_orm::sea_query::SimpleExpr {
 }
 
 /// A column-keyed row → a field-keyed row.
-pub fn to_fields(m: &Model, row: Map<String, Value>) -> Row {
+/// A column-keyed row read from the database → a field-keyed row, each
+/// value typed as `backend`'s JS driver returns it
+/// ([`crate::convert::driver_value`]).
+pub fn to_fields(m: &Model, mut row: Map<String, Value>, backend: DbBackend) -> Row {
     let mut out = Row::new();
     for f in m.fields.values() {
+        let v = row.remove(&f.column).unwrap_or(Value::Null);
         out.insert(
             f.name.clone(),
-            row.get(&f.column).cloned().unwrap_or(Value::Null),
+            crate::convert::driver_value(backend, &f.data_type.name, v),
         );
     }
     out
@@ -603,4 +767,163 @@ pub fn to_columns(m: &Model, row: &Row) -> Map<String, Value> {
         }
     }
     out
+}
+
+/// A relationship loaded for many parents at once (see
+/// [`Reader::batch_link`]): `target.target_column IN (parent values)`, the
+/// rows then grouped by [`BatchLink::key`] of `target_field`.
+#[derive(Debug, Clone)]
+pub struct BatchLink {
+    pub target_column: String,
+    pub target_field: String,
+    pub parent_field: String,
+}
+
+impl BatchLink {
+    /// `target_column IN (values)`.
+    pub fn condition(&self, values: &[Value]) -> Condition {
+        let vals: Vec<sea_orm::sea_query::SimpleExpr> = values
+            .iter()
+            .map(|v| match v {
+                Value::Number(n) => n
+                    .as_i64()
+                    .map(Expr::val)
+                    .unwrap_or_else(|| Expr::val(n.to_string())),
+                Value::String(s) => Expr::val(s.clone()),
+                other => Expr::val(other.to_string()),
+            })
+            .collect();
+        Condition::all().add(Expr::col(Alias::new(&self.target_column)).is_in(vals))
+    }
+
+    /// A link value as a grouping key (`1` and `"1"` are the same link).
+    pub fn key(v: &Value) -> Option<String> {
+        match v {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        }
+    }
+}
+
+/// Per-request batching of relationship reads (a DataLoader): sibling loads
+/// of the same relationship with the same query (`shape`) join one batch,
+/// whose first member waits until no new member arrives, then runs one
+/// `IN (...)` query for every member's link value and hands each its rows.
+#[derive(Default)]
+pub struct Batches {
+    pending: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Batch>>>,
+}
+
+#[derive(Default)]
+struct Batch {
+    /// Link values (deduplicated by key), and whether the batch has closed.
+    members: std::sync::Mutex<(Vec<Value>, std::collections::HashSet<String>, bool)>,
+    result: tokio::sync::OnceCell<Result<std::collections::HashMap<String, Vec<Row>>, OrmError>>,
+}
+
+impl Batches {
+    /// The rows of batch `shape` whose `link.target_field` matches `value`.
+    /// `load` runs the batch's query for every member's value (whichever
+    /// member runs it, the query is the same).
+    pub async fn load<F, Fut>(
+        &self,
+        shape: &str,
+        link: &BatchLink,
+        value: &Value,
+        load: F,
+    ) -> Result<Vec<Row>, OrmError>
+    where
+        F: FnOnce(Vec<Value>) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<Row>, OrmError>>,
+    {
+        let Some(key) = BatchLink::key(value) else {
+            return Ok(vec![]);
+        };
+        let batch = loop {
+            let batch = self
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(shape.to_string())
+                .or_default()
+                .clone();
+            let mut m = batch.members.lock().unwrap_or_else(|p| p.into_inner());
+            if m.2 {
+                // closed between the lookup and here: open a new one
+                drop(m);
+                self.close(shape, &batch);
+                continue;
+            }
+            if m.1.insert(key.clone()) {
+                m.0.push(value.clone());
+            }
+            drop(m);
+            break batch;
+        };
+        let groups = batch
+            .result
+            .get_or_init(|| async {
+                // let siblings join: yield until a round adds no member
+                let mut seen = batch
+                    .members
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0
+                    .len();
+                loop {
+                    tokio::task::yield_now().await;
+                    let now = batch
+                        .members
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0
+                        .len();
+                    if now == seen {
+                        break;
+                    }
+                    seen = now;
+                }
+                let values = {
+                    let mut m = batch.members.lock().unwrap_or_else(|p| p.into_inner());
+                    m.2 = true;
+                    std::mem::take(&mut m.0)
+                };
+                self.close(shape, &batch);
+                let rows = load(values).await?;
+                let mut groups: std::collections::HashMap<String, Vec<Row>> =
+                    std::collections::HashMap::new();
+                for row in rows {
+                    if let Some(k) = row.get(&link.target_field).and_then(BatchLink::key) {
+                        groups.entry(k).or_default().push(row);
+                    }
+                }
+                Ok(groups)
+            })
+            .await;
+        match groups {
+            Ok(g) => Ok(g.get(&key).cloned().unwrap_or_default()),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    /// Forget `batch` as the open batch for `shape` (if it still is).
+    fn close(&self, shape: &str, batch: &std::sync::Arc<Batch>) {
+        let mut p = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if p.get(shape)
+            .is_some_and(|b| std::sync::Arc::ptr_eq(b, batch))
+        {
+            p.remove(shape);
+        }
+    }
+}
+
+impl Model {
+    /// Reads of this model can be batched across parents: no find or count
+    /// hooks see (or reshape) the query.
+    pub fn batchable_reads(&self) -> bool {
+        !["beforeFind", "afterFind", "beforeCount"]
+            .iter()
+            .any(|h| self.methods.hooks.contains_key(*h))
+    }
 }

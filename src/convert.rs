@@ -222,7 +222,11 @@ pub fn from_db_value(v: DbValue) -> Value {
         DbValue::SmallUnsigned(i) => i.map(Value::from).unwrap_or(Value::Null),
         DbValue::Unsigned(i) => i.map(Value::from).unwrap_or(Value::Null),
         DbValue::BigUnsigned(i) => i.map(Value::from).unwrap_or(Value::Null),
-        DbValue::Float(f) => f.map(|f| crate::js_number(f as f64)).unwrap_or(Value::Null),
+        // a REAL's shortest decimal form (`0.1`, not `0.10000000149011612`),
+        // as the database prints it to the JS driver
+        DbValue::Float(f) => f
+            .map(|f| crate::js_number(f.to_string().parse::<f64>().unwrap_or(f as f64)))
+            .unwrap_or(Value::Null),
         DbValue::Double(f) => f.map(crate::js_number).unwrap_or(Value::Null),
         DbValue::String(s) => s.map(Value::String).unwrap_or(Value::Null),
         DbValue::Char(c) => c
@@ -232,8 +236,9 @@ pub fn from_db_value(v: DbValue) -> Value {
             .map(|b| Value::String(String::from_utf8_lossy(&b).into_owned()))
             .unwrap_or(Value::Null),
         DbValue::Json(j) => j.map(|j| *j).unwrap_or(Value::Null),
+        // with its scale (`10.50`); [`driver_value`] types it per database
         DbValue::Decimal(d) => d
-            .map(|d| Value::String(d.normalize().to_string()))
+            .map(|d| Value::String(d.to_string()))
             .unwrap_or(Value::Null),
         DbValue::Uuid(u) => u
             .map(|u| Value::String(u.to_string()))
@@ -255,5 +260,29 @@ pub fn from_db_value(v: DbValue) -> Value {
             .map(|d| Value::String(iso(&d.to_utc())))
             .unwrap_or(Value::Null),
         other => Value::String(format!("{other:?}")),
+    }
+}
+
+/// A column value as the database's JS driver hands it to Sequelize (and so
+/// to hooks, methods and the GraphQL output):
+///
+/// - SQLite (`sqlite3`): DECIMAL and BIGINT are JS numbers (a BIGINT past
+///   2^53 loses precision; a DECIMAL loses its scale);
+/// - MySQL (`mysql2`, Sequelize's defaults): DECIMAL is text with its scale,
+///   BIGINT a JS number;
+/// - Postgres (`pg`): DECIMAL and BIGINT are text, exact.
+pub fn driver_value(backend: sea_orm::DbBackend, data_type: &str, v: Value) -> Value {
+    use sea_orm::DatabaseBackend::*;
+    match (backend, data_type, v) {
+        (Sqlite, "DECIMAL", Value::String(s)) => match s.parse::<f64>() {
+            Ok(f) => crate::js_number(f),
+            Err(_) => Value::String(s),
+        },
+        (Sqlite | MySql, "BIGINT", Value::Number(n)) => match n.as_i64() {
+            Some(i) => crate::js_number(i as f64),
+            None => Value::Number(n),
+        },
+        (Postgres, "BIGINT", Value::Number(n)) => Value::String(n.to_string()),
+        (_, _, v) => v,
     }
 }

@@ -298,6 +298,21 @@ fn typed(meta: &crate::model::FieldMeta, v: &Value) -> Value {
         meta.data_type.name.as_str(),
         "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT"
     );
+    // a DECIMAL / FLOAT compared with text (GraphQL's `String` decimals):
+    // inlined as a quoted literal, as Sequelize sends it, which every
+    // database reads as a number in a numeric comparison (Postgres will not
+    // compare `numeric >= text` with a bound text parameter)
+    let fractional = matches!(
+        meta.data_type.name.as_str(),
+        "DECIMAL" | "FLOAT" | "REAL" | "DOUBLE"
+    );
+    if fractional {
+        return match v {
+            Value::String(s) => serde_json::json!({ "$sql_literal": s }),
+            Value::Array(a) => Value::Array(a.iter().map(|x| typed(meta, x)).collect()),
+            other => other.clone(),
+        };
+    }
     if !integral {
         return v.clone();
     }

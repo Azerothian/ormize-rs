@@ -35,6 +35,8 @@ pub struct ScopeCx {
     /// The request's transaction, when Postgres row-level security applies
     /// (opened with the request's settings and role).
     pub txn: Option<Arc<sea_orm::DatabaseTransaction>>,
+    /// The request's batched relationship reads ([`crate::read::Batches`]).
+    pub batches: Arc<crate::read::Batches>,
 }
 
 /// `ScopeDeniedError`.
@@ -64,6 +66,7 @@ impl ScopeCx {
             filters: false,
             bypass: Default::default(),
             txn: None,
+            batches: Default::default(),
         }
     }
 

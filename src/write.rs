@@ -26,13 +26,23 @@ pub trait KeyTranslator: Send + Sync {
         Ok(tree.clone())
     }
     /// The values of `model`'s primary and foreign keys in a create / update
-    /// input (B4).
+    /// input (B4), decoded as gqlize's `translateId` leaves them (a decoded
+    /// id is text, as in JS).
     fn input(
         &self,
         _model: &str,
         input: &Map<String, Value>,
     ) -> Result<Map<String, Value>, OrmError> {
         Ok(input.clone())
+    }
+    /// Decoded keys typed for their columns (an integer key's text becomes a
+    /// number), after the checks that compare them as JS would.
+    fn normalize(
+        &self,
+        _model: &str,
+        input: Map<String, Value>,
+    ) -> Result<Map<String, Value>, OrmError> {
+        Ok(input)
     }
 }
 
@@ -721,12 +731,20 @@ impl<'a> Writer<'a> {
         let mut values = self.process_inputs(m, &raw)?;
         values = self.keys.input(model, &values)?;
         // the `set` half of a scope: values it forces (a client value that
-        // disagrees is a forged request, refused)
+        // disagrees is a forged request, refused). Compared as JS's `!==`
+        // does, before keys are typed: a decoded id is text, so it never
+        // equals a numeric forced key.
+        let forced_check = forced.as_ref().map(|forced| {
+            forced
+                .iter()
+                .any(|(k, v)| values.get(k).is_some_and(|x| !x.is_null() && x != v))
+        });
+        if forced_check == Some(true) {
+            return Err(scope::denied(model, ScopeOperation::Create));
+        }
+        values = self.keys.normalize(model, values)?;
         if let Some(forced) = forced {
             for (k, v) in forced {
-                if values.get(&k).is_some_and(|x| !x.is_null() && x != &v) {
-                    return Err(scope::denied(model, ScopeOperation::Create));
-                }
                 values.insert(k, v);
             }
         }
@@ -774,7 +792,7 @@ impl<'a> Writer<'a> {
             .entity(m)?
             .insert(db, to_columns(m, &values))
             .await?;
-        let mut row = to_fields(m, inserted);
+        let mut row = to_fields(m, inserted, self.backend);
         if hooked {
             let mut inst = Value::Object(row);
             m.run_hooks(&["afterCreate", "afterSave"], &mut inst)?;
@@ -799,6 +817,7 @@ impl<'a> Writer<'a> {
             .cloned()
             .unwrap_or_default();
         let decoded = self.keys.input(model, &input)?;
+        let decoded = self.keys.normalize(model, decoded)?;
         let decoded = self.before_map(m, Event::MutationUpdate, decoded)?;
         let where_ = match entry.get("where") {
             Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
