@@ -15,6 +15,7 @@
 //! - [`model`]: the resolved registry every projection is built from.
 //! - [`filter`]: portable `where` trees → sea-query conditions.
 //! - [`convert`]: column types and values ↔ gqlize types and JSON.
+//! - [`geometry`]: PostGIS geometry columns as GeoJSON (Postgres only).
 //! - [`rls`]: Postgres row-level security policies, their DDL, and the
 //!   per-transaction settings.
 //!
@@ -28,6 +29,7 @@ pub mod csv;
 pub mod definition;
 pub mod entity;
 pub mod filter;
+pub mod geometry;
 pub mod model;
 pub mod permission;
 pub mod plugin;

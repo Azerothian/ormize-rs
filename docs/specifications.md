@@ -85,6 +85,7 @@ convert between the two (§8.9).
 | `entity` | `DynEntity`, `Find`, `EntityHandle`; SeaORM entity description (`model`, `Models`) (§5.4) |
 | `table` | `TableEntity`: a model run from its metadata (§5.5) |
 | `convert` | Column types and values ↔ gqlize types and JSON (§6) |
+| `geometry` | PostGIS geometry columns as GeoJSON, Postgres only (§6.1) |
 | `filter` | Portable `where` → sea-query `Condition` (§7) |
 | `read` | `Reader`, `ListQuery`, eager finds, batching (§8) |
 | `write` | `Writer`, `MutationArgs`, `KeyTranslator` (§9) |
@@ -384,6 +385,9 @@ pub trait DynEntity: Send + Sync {
     fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>>;
     #[cfg(feature = "sea-orm")] fn register_schema(&self, b: sea_orm::SchemaBuilder) -> sea_orm::SchemaBuilder;
     fn create_table(&self, backend: Backend) -> TableCreateStatement;
+    // provided: create_table, refused for a table that cannot live on
+    // `backend` (a geometry column anywhere but Postgres, §6.1)
+    fn try_create_table(&self, backend: Backend) -> Result<TableCreateStatement, OrmError>;
 }
 pub struct Find { pub condition: Condition, pub order: Vec<(String, bool)>, pub limit: Option<u64>, pub offset: Option<u64> }
 ```
@@ -425,7 +429,11 @@ Rust-first models: `describe::<E>("Name")` returns a `ModelBuilder<E>`;
   receives the model's name.
 - At runtime these models run through the entity's own SeaORM query API
   (`find` on `db.for_reads()`, `insert` on `db.for_writes()`), so they need
-  the SeaORM adapter (§3.3).
+  the SeaORM adapter (§3.3). An entity with a PostGIS geometry column
+  (`column_type = "custom(\"geometry(Point, 3857)\")"`, §6.1) is the
+  exception: SeaORM cannot read or write the column as GeoJSON, so its
+  operations run as a `TableEntity` over the entity's columns (§5.5), on
+  any adapter.
 
 ### 5.5 `TableEntity`: models from metadata
 
@@ -444,7 +452,13 @@ the keys they reference, plus its timestamps).
   An insert with no values is `INSERT ... DEFAULT VALUES`.
 - `create_table` emits `IF NOT EXISTS`, `NOT NULL` for primary keys and
   `ddl_not_null` fields, `UNIQUE` for non-key unique fields, and a composite
-  primary key index when there are several keys.
+  primary key index when there are several keys. A geometry column is
+  emitted as its PostGIS type (`geometry(Point,3857)`, §6.1).
+- A geometry column is selected as `ST_AsGeoJSON(col, 15, 2)::json` (also
+  in `RETURNING`, under the column's name) and written through
+  `ST_GeomFromGeoJSON`; its `ColumnSpec` from `columns()` is `Json`. A
+  table with a geometry column refuses `find`, `insert` and `update` on any
+  backend but Postgres.
 
 ---
 
@@ -459,7 +473,9 @@ the keys they reference, plus its timestamps).
   enums → `["ENUM", ...]`; anything else `STRING`).
 - `column_type(&DataType) -> ColumnType`: the inverse, for models without a
   typed entity (`DATE` → `DateTime`, `DATEONLY` → `Date`, `JSON`/`JSONB` →
-  `Json`, `UUID*` → `Uuid`; unknown names → `Text`).
+  `Json`, `UUID*` → `Uuid`, `GEOMETRY` → `Custom("geometry(...)")`;
+  unknown names → `Text`). `data_type` maps a `Custom` PostGIS type back to
+  `GEOMETRY` (§6.1).
 - `to_db_value(ty, &Value)`: JSON to a typed sea-query value. Integers accept
   numbers and numeric strings, booleans accept bools and integers, decimals
   parse their text, date-times use `parse_datetime`. A value that cannot be
@@ -476,6 +492,68 @@ the keys they reference, plus its timestamps).
   UTC), and bare dates (midnight UTC).
 - `ormize::js_number(f64)` writes integral values (below 2^53) without a
   fraction, as `JSON.stringify` does.
+
+### 6.1 PostGIS geometry columns (`geometry`)
+
+Postgres only. A geometry column is read and written as a GeoJSON value,
+with the `crs` Sequelize returned:
+`{"type":"Point","coordinates":[x,y],"crs":{"type":"name","properties":{"name":"EPSG:3857"}}}`.
+
+**Declaring one.**
+
+- In a `Definition`: `"type": ["GEOMETRY", "POINT", 3857]` (Sequelize's
+  `GEOMETRY("point", 3857)`). Kind and SRID are both optional:
+  `["GEOMETRY", "POINT"]`, plain `"GEOMETRY"` (any geometry, any SRID).
+  The kind is any PostGIS kind in any case (`POINT`, `LineString`,
+  `MultiPolygon`, `GeometryCollection`, with a `Z`, `M` or `ZM` suffix);
+  `Registry::new` refuses another kind or a bad SRID
+  (`` `Model.field`: `CIRCLE` is not a PostGIS geometry kind ... ``).
+- On a SeaORM entity: `#[sea_orm(column_type =
+  "custom(\"geometry(Point, 3857)\")", nullable)]` on an
+  `Option<Json>` field (any `ColumnType::Custom` naming `geometry`,
+  `geometry(Kind)` or `geometry(Kind, srid)`; case and spacing are free).
+  The field's data type becomes `["GEOMETRY", "POINT", 3857]`.
+- In Rust: `geometry::Geometry { kind, srid }` (`Geometry::point(3857)`,
+  `Geometry::new(Some("point"), Some(3857))`), with `data_type()`,
+  `column_type()` (`ColumnType::Custom("geometry(Point,3857)")`),
+  `sql_type()`, and `from_data_type` / `from_column_type` / `parse_sql`.
+
+**DDL.** `convert::column_type` maps `GEOMETRY` to the `Custom` type, so
+`create_table` emits `geometry(Point,3857)` (`geometry` without a kind,
+`geometry(Geometry,4326)` with only an SRID). The database needs the
+extension first: `CREATE EXTENSION IF NOT EXISTS postgis` belongs in the
+app's own migration; ormize never creates it.
+
+**Writes.** The value is a GeoJSON object, or text holding one, with a
+string `type`; `null` writes `NULL`. A column with an SRID drops the value's
+`crs` and writes `ST_SetSRID(ST_GeomFromGeoJSON(CAST($1 AS text)), <srid>)`;
+one without writes `ST_GeomFromGeoJSON(...)`, keeping the value's own `crs`
+(PostGIS reads a GeoJSON without one as SRID 4326). Anything else fails:
+`cannot store <v> in a geometry column: not GeoJSON`. PostGIS reports
+invalid GeoJSON itself.
+
+**Reads.** `ST_AsGeoJSON(col, 15, 2)::json`: up to 15 decimals, with the
+short `crs` (`EPSG:<srid>`; none for SRID 0). `convert::driver_value`
+orders its keys as Sequelize returned them: `type`, the rest, `crs` last.
+Coordinates are JSON numbers (`153`, `-27.5`).
+
+**Filters and ordering.** A geometry field takes only null checks (`eq` /
+`is` with `null`, `ne` / `not` with `null`, or the field set to `null`) and
+`withinDistance: {geometry, distance}`, which is `ST_DWithin(col,
+<geometry>, distance)` with the geometry written as above (so in the
+column's SRID) and the distance in the SRID's units (metres for 3857).
+`withinDistance` needs Postgres (`gqlize: the "withinDistance" operator
+requires the postgres dialect`); any other operator fails
+(`` `Model.field` is a geometry column: it can only be filtered by `withinDistance` or a null check, not `<op>` ``).
+Ordering by a geometry field fails (`` `Model.field` is a geometry column:
+it cannot be sorted ``).
+
+**Other backends.** `Registry::check_backend(backend)` refuses a registry
+with a geometry field on SQLite or MySQL (`` `Model.field` is a PostGIS
+geometry column: geometry columns need Postgres, not SQLite ``); call it
+where the registry meets its connection. `DynEntity::try_create_table`
+refuses the DDL, and the table entity refuses reads and writes, with the
+same message (naming the table and column).
 
 ---
 
@@ -530,7 +608,8 @@ literal (so the database reports it); on `DECIMAL` / `FLOAT` / `REAL` /
 | `between`, `notBetween` | first two values; missing ones are `NULL` |
 | `contains`, `contained`, `overlap`, `adjacent`, `strictLeft`, `strictRight`, `noExtendRight`, `noExtendLeft`, `regexp`, `notRegexp`, `iRegexp`, `notIRegexp` | Postgres only (`@>`, `<@`, `&&`, `-|-`, `<<`, `>>`, `&<`, `&>`, `~`, `!~`, `~*`, `!~*`). `contains` / `contained` with an array inline `ARRAY[...]`; range operators with an array inline a range literal `'[a,b)'`. Elsewhere: `gqlize: the "<op>" operator requires the postgres dialect`. |
 
-Any other operator fails with `unknown operator `<op>``.
+Any other operator fails with `unknown operator `<op>``. Geometry fields
+take their own operators instead (null checks and `withinDistance`, §6.1).
 
 ### 7.3 Relationship quantifiers
 
@@ -599,6 +678,7 @@ relationship (with its own `where`, `deleted` and nested requirements).
 maps fields to columns (an unknown field fails), then adds the **primary
 key ascending** as a tiebreaker unless the last entry already is the
 primary key. A composite key appends every key column not already present.
+A geometry field cannot be ordered by (§6.1).
 
 ### 8.4 `list` and `count`
 
@@ -1455,6 +1535,7 @@ excluded.
 | Composite keys in relationships | Single-column keys only (SeaORM description refuses others) |
 | Eager `belongsToMany` includes | Not JOINed by `list_eager` |
 | Range / array / regexp operators | Postgres only, as in Sequelize (§7.2) |
+| Sequelize `GEOMETRY` on any dialect with geometry support; filtered with Sequelize operators | PostGIS on Postgres only; GeoJSON in and out; only null checks and `withinDistance` filter it, and it cannot be sorted (§6.1) |
 | A role rule's `any` drops its branches' `set`s, so an `any` of `own` / `tenant` branches creates unscoped | The first forcing branch's values are forced and the row is re-checked against the OR (§11.2) |
 | `add` on a belongsTo / hasOne is not in the schema (and has no accessor to run) | Refused with an error (§9.6); a filter-form `remove` on one is refused too |
 
@@ -1473,10 +1554,11 @@ purpose is in the table above.
 | `tests/adapters.rs` | One scenario (creates with nested creates, a failing entry rolling back as a whole, filters / ordering / paging, an eager find, update and delete, savepoints, a dropped transaction rolling back) run through each adapter on SQLite; with both adapters on, they must agree row for row. With `ORMIZE_PG_A`/`_B` or `ORMIZE_MYSQL_A`/`_B` (two empty databases each) the same comparison runs on Postgres / MySQL, skipped otherwise. Also: a Diesel `table!` as a model, a SeaORM entity model on its own adapter (pool and transactions), and that a SeaORM entity model fails cleanly on another adapter. |
 | `tests/plugin.rs` | A claimed model's `mutate` goes to the plugin (nothing written, context passed, `MutationArgs` survive a JSON round trip); an unclaimed model is written; a `direct` scope writes the claimed model; CSV uploads to a claimed model go to `MutationPlugin::csv` (with their `apply`), or are refused by the default and write nothing. |
 | `tests/writes.rs` | `RoleBased` `any` on create (the forced value and the OR, a forged value refused, a create never unscoped); the create re-check catching a hook that moves a forced value (for `own` and `any`); transforms from `MutationArgs::apply` only, on create and update; `write_import` returning `after`'s rows; `add` refused on belongsTo / hasOne, `remove` taking `true` / `false` only, `set` linking; writes the database refuses (SQLite `RAISE(IGNORE)` triggers standing in for row-level security) left out of update, soft and hard delete and restore results, a refused belongsTo link keeping the parent's key, a refused CSV update row `CSV_ROW_NO_MATCH`. |
+| `tests/geometry.rs` | PostGIS columns (§6.1): bad declarations refused, the DDL type, other backends refused (registry, DDL, reads and writes on SQLite), a SeaORM entity's `Custom` column type. With `ORMIZE_PG_A` (a Postgres with PostGIS available; the test creates the extension) one scenario: creates (object, text and null GeoJSON; nested), the exact GeoJSON returned, the SRID stored, `withinDistance`, null checks, equality and ordering refused, an eager find's JOINed geometry, update, a non-GeoJSON value refused; and a SeaORM entity's geometry column. With `ORMIZE_PG_B` as well (feature `diesel`), Diesel runs the scenario too and must agree. |
 | `tests/replicas.rs` | `ReadReplicas` over two SQLite files that do not replicate: writes land on the primary, a read outside a transaction is answered by the replica, reads and writes inside a transaction run on the primary, and with no replicas everything reads the primary. |
 | `tests/common/` | A SQLite file through whichever adapter is compiled in (SeaORM, else Diesel) and the registry's tables, so `plugin`, `writes` and `replicas` run under every feature set. |
 | Unit tests in `src/` | `adapter::replicas` (`is_read`), `cache` (concurrent reads share one fetch; invalidation), `csv` (`write_csv` quoting), `csv::read` (csv-parse behaviour),
-`csv::header` (header paths, cell readers), `model` (default key names, pluralization), `permission` (`deepmerge`, role gates, scope sugar). |
+`csv::header` (header paths, cell readers), `geometry` (declarations, statements, key order, backend refusal), `model` (default key names, pluralization), `permission` (`deepmerge`, role gates, scope sugar). |
 
 Query behaviour beyond these (filters, reads, writes, scopes, hooks, CSV
 end to end) is covered by gqlize-rs's conformance suite, which pins this

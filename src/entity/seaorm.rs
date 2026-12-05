@@ -44,12 +44,52 @@ use crate::model::{Association, DefinitionError, FieldMeta, Model, Registry};
 use crate::with_sea;
 use crate::OrmError;
 
-struct Handle<E>(PhantomData<fn() -> E>);
+/// A SeaORM entity's operations. An entity with a PostGIS geometry column
+/// runs through ormize's own sea-query statements instead
+/// ([`crate::table::TableEntity`] over its columns): SeaORM's query API can
+/// neither read nor write the column as GeoJSON.
+struct Handle<E> {
+    table: Option<crate::table::TableEntity>,
+    _e: PhantomData<fn() -> E>,
+}
 
 impl<E> Handle<E>
 where
     E: EntityTrait,
 {
+    fn new() -> Self {
+        let has_geometry = E::Column::iter().any(|c| {
+            crate::geometry::Geometry::from_column_type(c.def().get_column_type()).is_some()
+        });
+        let table = has_geometry.then(|| {
+            let pks: Vec<String> = E::PrimaryKey::iter()
+                .map(|p| p.into_column().as_str().to_string())
+                .collect();
+            let auto_increment = <E::PrimaryKey as PrimaryKeyTrait>::auto_increment();
+            crate::table::TableEntity::new(
+                E::default().table_name(),
+                E::Column::iter()
+                    .map(|c| {
+                        let def = c.def();
+                        let pk = pks.iter().any(|p| p == c.as_str());
+                        crate::table::TableColumn {
+                            name: c.as_str().to_string(),
+                            ty: def.get_column_type().clone(),
+                            primary_key: pk,
+                            auto_increment: pk && auto_increment,
+                            not_null: pk || !def.is_null(),
+                            unique: def.is_unique(),
+                        }
+                    })
+                    .collect(),
+            )
+        });
+        Handle {
+            table,
+            _e: PhantomData,
+        }
+    }
+
     fn column(name: &str) -> Result<E::Column, OrmError> {
         E::Column::iter()
             .find(|c| c.as_str() == name)
@@ -77,6 +117,9 @@ where
         db: Db<'a>,
         q: Find,
     ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, OrmError>> {
+        if let Some(t) = &self.table {
+            return t.find(db, q);
+        }
         Box::pin(async move {
             let mut select = E::find().filter(q.condition);
             for (col, desc) in &q.order {
@@ -97,11 +140,19 @@ where
 
     fn columns(&self) -> Vec<crate::adapter::ColumnSpec> {
         E::Column::iter()
-            .map(|c| crate::adapter::ColumnSpec::new(c.as_str(), c.def().get_column_type().clone()))
+            .map(|c| {
+                crate::adapter::ColumnSpec::new(
+                    c.as_str(),
+                    crate::geometry::decode_type(c.def().get_column_type()),
+                )
+            })
             .collect()
     }
 
     fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
+        if let Some(t) = &self.table {
+            return t.count(db, condition);
+        }
         Box::pin(async move {
             let r = SeaRef::of(db.for_reads()).await?;
             Ok(with_sea!(r, |c| E::find()
@@ -116,6 +167,9 @@ where
         db: Db<'a>,
         values: Map<String, Value>,
     ) -> BoxFut<'a, Result<Map<String, Value>, OrmError>> {
+        if let Some(t) = &self.table {
+            return t.insert(db, values);
+        }
         Box::pin(async move {
             let mut am = <E::ActiveModel as ActiveModelTrait>::default();
             for (col, v) in values {
@@ -137,6 +191,9 @@ where
         values: Map<String, Value>,
         condition: Condition,
     ) -> BoxFut<'a, Result<u64, OrmError>> {
+        if let Some(t) = &self.table {
+            return t.update(db, values, condition);
+        }
         Box::pin(async move {
             if values.is_empty() {
                 return Ok(0);
@@ -155,6 +212,9 @@ where
     }
 
     fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
+        if let Some(t) = &self.table {
+            return t.delete(db, condition);
+        }
         Box::pin(async move {
             let r = SeaRef::of(db.for_writes()).await?;
             Ok(with_sea!(r, |c| E::delete_many().filter(condition).exec(c).await)?.rows_affected)
@@ -296,7 +356,7 @@ impl<E: EntityTrait> ModelBuilder<E> {
             name: name.to_string(),
             to_source: to_source.def(),
             to_target: to_target.def(),
-            junction: EntityHandle(Arc::new(Handle::<J>(PhantomData))),
+            junction: EntityHandle(Arc::new(Handle::<J>::new())),
             timestamps: find(&["created_at", "createdAt"]).zip(find(&["updated_at", "updatedAt"])),
         });
         self
@@ -792,7 +852,7 @@ where
             associations: IndexMap::new(),
             primary_key,
             primary_keys,
-            entity: Some(EntityHandle(Arc::new(Handle::<E>(PhantomData)))),
+            entity: Some(EntityHandle(Arc::new(Handle::<E>::new()))),
             methods: self.methods.clone(),
         })
     }

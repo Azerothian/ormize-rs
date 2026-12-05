@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use crate::adapter::{query_u64, Backend, BoxFut, ColumnSpec, Db};
 use crate::convert::{column_type, from_db_value, to_db_value};
 use crate::entity::{DynEntity, Find};
+use crate::geometry::{decode_type, Geometry};
 use crate::model::{Model, Registry};
 use crate::OrmError;
 
@@ -30,19 +31,51 @@ pub struct TableColumn {
 pub struct TableEntity {
     pub table: String,
     pub columns: Vec<TableColumn>,
+    /// The columns as their reads decode them (a geometry column's GeoJSON
+    /// as `Json`).
     specs: Vec<ColumnSpec>,
+    /// Each column's PostGIS declaration, when it is a geometry column.
+    geo: Vec<Option<Geometry>>,
 }
 
 impl TableEntity {
     pub fn new(table: impl Into<String>, columns: Vec<TableColumn>) -> Self {
         let specs = columns
             .iter()
-            .map(|c| ColumnSpec::new(c.name.clone(), c.ty.clone()))
+            .map(|c| ColumnSpec::new(c.name.clone(), decode_type(&c.ty)))
+            .collect();
+        let geo = columns
+            .iter()
+            .map(|c| Geometry::from_column_type(&c.ty))
             .collect();
         TableEntity {
             table: table.into(),
             columns,
             specs,
+            geo,
+        }
+    }
+
+    /// Whether any column is a PostGIS geometry column.
+    pub fn has_geometry(&self) -> bool {
+        self.geo.iter().any(Option::is_some)
+    }
+
+    /// Geometry columns need Postgres.
+    fn require_backend(&self, backend: Backend) -> Result<(), OrmError> {
+        crate::geometry::require_postgres(
+            &self.table,
+            self.columns.iter().map(|c| (c.name.as_str(), &c.ty)),
+            backend,
+        )
+    }
+
+    /// A column as reads select it: a geometry column as its GeoJSON.
+    fn read_expr(&self, i: usize) -> SimpleExpr {
+        let c = Expr::col(Alias::new(&self.columns[i].name));
+        match &self.geo[i] {
+            Some(g) => g.select(c),
+            None => c,
         }
     }
 
@@ -115,8 +148,18 @@ impl TableEntity {
         values
             .into_iter()
             .map(|(col, v)| {
-                let c = self.column(&col)?;
-                Ok((Alias::new(col), SimpleExpr::from(to_db_value(&c.ty, &v)?)))
+                let i = self
+                    .columns
+                    .iter()
+                    .position(|c| c.name == col)
+                    .ok_or_else(|| {
+                        OrmError::msg(format!("{} has no column `{col}`", self.table))
+                    })?;
+                let e = match &self.geo[i] {
+                    Some(g) => g.write(&v)?,
+                    None => SimpleExpr::from(to_db_value(&self.columns[i].ty, &v)?),
+                };
+                Ok((Alias::new(col), e))
             })
             .collect()
     }
@@ -124,8 +167,12 @@ impl TableEntity {
     fn select(&self) -> sea_query::SelectStatement {
         let mut q = Query::select();
         q.from(Alias::new(&self.table));
-        for c in &self.columns {
-            q.column(Alias::new(&c.name));
+        for (i, c) in self.columns.iter().enumerate() {
+            if self.geo[i].is_some() {
+                q.expr_as(self.read_expr(i), Alias::new(&c.name));
+            } else {
+                q.column(Alias::new(&c.name));
+            }
         }
         q
     }
@@ -136,6 +183,7 @@ impl TableEntity {
         values: Map<String, Value>,
     ) -> Result<Map<String, Value>, OrmError> {
         let backend = db.backend();
+        self.require_backend(backend)?;
         let given_pk: Vec<(String, Value)> = self
             .columns
             .iter()
@@ -153,9 +201,18 @@ impl TableEntity {
             q.values(vals).map_err(|e| OrmError::msg(e.to_string()))?;
         }
         if backend.returning() {
-            q.returning(
-                Query::returning().columns(self.columns.iter().map(|c| Alias::new(&c.name))),
-            );
+            // a geometry column comes back as its GeoJSON, under its name
+            q.returning(Query::returning().exprs((0..self.columns.len()).map(|i| {
+                let e = self.read_expr(i);
+                if self.geo[i].is_some() {
+                    Expr::cust_with_exprs(
+                        "$1 AS $2",
+                        [e, Expr::col(Alias::new(&self.columns[i].name))],
+                    )
+                } else {
+                    e
+                }
+            })));
             let rows = db.query(backend.build(&q), &self.specs).await?;
             return rows.into_iter().next().map(|r| self.row(r)).ok_or_else(|| {
                 OrmError::msg(format!("INSERT into {} returned no row", self.table))
@@ -201,6 +258,7 @@ impl DynEntity for TableEntity {
         q: Find,
     ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, OrmError>> {
         Box::pin(async move {
+            self.require_backend(db.backend())?;
             let mut s = self.select();
             s.cond_where(q.condition);
             for (col, desc) in &q.order {
@@ -257,6 +315,7 @@ impl DynEntity for TableEntity {
             if values.is_empty() {
                 return Ok(0);
             }
+            self.require_backend(db.backend())?;
             let mut q = Query::update();
             q.table(Alias::new(&self.table))
                 .values(self.values(values)?)

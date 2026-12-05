@@ -292,6 +292,21 @@ fn object(
                     }
                     return Err(Error::msg(format!("bad filter for {field}")));
                 };
+                if let Some(g) = crate::geometry::Geometry::from_data_type(&meta.data_type) {
+                    let g = g.map_err(Error::msg)?;
+                    for (op, value) in ops {
+                        all = all.add(geometry_operator(
+                            cx,
+                            &g,
+                            qcol(qualified(cx, parent_ref), &meta.column),
+                            &model.name,
+                            field,
+                            op,
+                            value,
+                        )?);
+                    }
+                    continue;
+                }
                 for (op, value) in ops {
                     all = all.add(operator(
                         cx,
@@ -305,6 +320,37 @@ fn object(
         }
     }
     Ok(all)
+}
+
+/// A geometry column's operators: null checks (`eq` / `is` with `null`,
+/// `ne` / `not` with `null`) and `withinDistance` (Postgres only).
+fn geometry_operator(
+    cx: &FilterCtx,
+    g: &crate::geometry::Geometry,
+    column: Expr,
+    model: &str,
+    field: &str,
+    op: &str,
+    v: &Value,
+) -> Result<Condition, Error> {
+    let e = match (op, v) {
+        ("eq" | "is", Value::Null) => column.is_null(),
+        ("ne" | "not", Value::Null) => column.is_not_null(),
+        ("withinDistance", _) => {
+            if cx.backend != Backend::Postgres {
+                return Err(Error::msg(
+                    "gqlize: the \"withinDistance\" operator requires the postgres dialect",
+                ));
+            }
+            g.within(column, v)?
+        }
+        _ => {
+            return Err(Error::msg(format!(
+                "`{model}.{field}` is a geometry column: it can only be filtered by `withinDistance` or a null check, not `{op}`"
+            )))
+        }
+    };
+    Ok(Condition::all().add(e))
 }
 
 /// Values as the column's type: an integer column compares with numbers

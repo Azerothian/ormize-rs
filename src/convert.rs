@@ -52,6 +52,10 @@ pub fn data_type(t: &ColumnType) -> DataType {
         ColumnType::Cidr => named("CIDR"),
         ColumnType::Inet => named("INET"),
         ColumnType::MacAddr => named("MACADDR"),
+        ColumnType::Custom(_) => match crate::geometry::Geometry::from_column_type(t) {
+            Some(g) => g.data_type(),
+            None => named("STRING"),
+        },
         _ => named("STRING"),
     }
 }
@@ -181,6 +185,16 @@ pub fn to_db_value(t: &ColumnType, v: &Value) -> Result<DbValue, OrmError> {
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob => {
             DbValue::Bytes(text().map(|s| s.into_bytes()))
         }
+        // a geometry column's GeoJSON, as text (the entity wraps it in
+        // `ST_GeomFromGeoJSON`; see [`crate::geometry`])
+        ColumnType::Custom(_) if crate::geometry::Geometry::from_column_type(t).is_some() => {
+            DbValue::String(match v {
+                Value::Null => None,
+                Value::String(s) => Some(s.clone()),
+                Value::Object(_) => Some(v.to_string()),
+                _ => return Err(bad(t, v)),
+            })
+        }
         _ => DbValue::String(text()),
     })
 }
@@ -285,6 +299,8 @@ pub fn driver_value(backend: Backend, data_type: &str, v: Value) -> Value {
             None => Value::Number(n),
         },
         (Postgres, "BIGINT", Value::Number(n)) => Value::String(n.to_string()),
+        // GeoJSON as Sequelize returned it (`type`, `coordinates`, `crs`)
+        (_, "GEOMETRY", v) => crate::geometry::normalize(v),
         (_, _, v) => v,
     }
 }
@@ -317,6 +333,12 @@ pub fn column_type(t: &DataType) -> ColumnType {
         "JSON" | "JSONB" => ColumnType::Json,
         "UUID" | "UUIDV1" | "UUIDV4" => ColumnType::Uuid,
         "BLOB" => ColumnType::Blob,
+        // a PostGIS column (`geometry(Point,3857)`); a bad declaration is
+        // refused by `Registry::new`, so plain `geometry` here
+        "GEOMETRY" => match crate::geometry::Geometry::from_data_type(t) {
+            Some(Ok(g)) => g.column_type(),
+            _ => ColumnType::custom("geometry"),
+        },
         _ => ColumnType::Text,
     }
 }

@@ -216,6 +216,12 @@ impl<'a> Reader<'a> {
             let f = m
                 .field(&field)
                 .ok_or_else(|| OrmError::msg(format!("`{}` has no field `{field}`", m.name)))?;
+            if f.data_type.name.eq_ignore_ascii_case("GEOMETRY") {
+                return Err(OrmError::msg(format!(
+                    "`{}.{field}` is a geometry column: it cannot be sorted",
+                    m.name
+                )));
+            }
             out.push((f.column.clone(), desc));
         }
         if m.primary_keys.len() > 1 {
@@ -762,10 +768,14 @@ impl<'a> Reader<'a> {
             select.join_as(join, Alias::new(&target.table), Alias::new(&path), on);
             let dotted = path.replace("->", ".");
             for f in target.fields.values() {
-                select.expr_as(
-                    Expr::col((Alias::new(&path), Alias::new(&f.column))),
-                    Alias::new(format!("{dotted}.{}", f.column)),
-                );
+                let c = Expr::col((Alias::new(&path), Alias::new(&f.column)));
+                // a geometry column as its GeoJSON (decoded as `columns()`
+                // types it: JSON)
+                let e = match crate::geometry::Geometry::from_data_type(&f.data_type) {
+                    Some(Ok(g)) => g.select(c),
+                    _ => c,
+                };
+                select.expr_as(e, Alias::new(format!("{dotted}.{}", f.column)));
             }
             paths.push((path.clone(), target));
             self.eager_joins(select, target, &path, &path, &inc.children, paths)?;

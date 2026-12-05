@@ -80,6 +80,13 @@ pub trait DynEntity: Send + Sync {
     }
     /// The `CREATE TABLE` statement for `backend` (tests, quick starts).
     fn create_table(&self, backend: Backend) -> TableCreateStatement;
+    /// [`Self::create_table`], refused when the table cannot live on
+    /// `backend` (a PostGIS geometry column anywhere but Postgres).
+    fn try_create_table(&self, backend: Backend) -> Result<TableCreateStatement, OrmError> {
+        let t = self.create_table(backend);
+        crate::geometry::check_create(&t, backend)?;
+        Ok(t)
+    }
 }
 
 /// A column reference for conditions and ordering.

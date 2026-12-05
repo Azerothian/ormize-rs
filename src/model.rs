@@ -454,6 +454,11 @@ impl Registry {
                 )));
             }
             def.validate_filters().map_err(DefinitionError)?;
+            for (field, f) in &def.define {
+                if let Some(Err(e)) = crate::geometry::Geometry::from_data_type(&f.data_type) {
+                    return Err(DefinitionError(format!("`{}.{field}`: {e}", def.name)));
+                }
+            }
             models.insert(def.name.clone(), base_model(def));
         }
 
@@ -587,6 +592,28 @@ impl Registry {
 
     pub fn model(&self, name: &str) -> Option<&Model> {
         self.models.get(name)
+    }
+
+    /// Refuse a backend some model cannot run on: PostGIS geometry columns
+    /// (`GEOMETRY`) need Postgres. Call it where the registry meets its
+    /// connection; the entities refuse such reads and writes themselves too.
+    pub fn check_backend(&self, backend: crate::adapter::Backend) -> Result<(), DefinitionError> {
+        if backend == crate::adapter::Backend::Postgres {
+            return Ok(());
+        }
+        for m in self.models.values() {
+            for f in m.fields.values() {
+                if f.data_type.name.eq_ignore_ascii_case("GEOMETRY") {
+                    return Err(DefinitionError(format!(
+                        "`{}.{}` is a PostGIS geometry column: geometry columns need Postgres, not {}",
+                        m.name,
+                        f.name,
+                        crate::geometry::backend_name(backend)
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Primary and foreign keys: the fields minted as global ids.
