@@ -1,0 +1,1859 @@
+//! The mutation engine: ormize's `processCreate` / `processUpdate` /
+//! `processDelete` / `processRestore` / `processSelect` and relationship
+//! mutations, through SeaORM. The rules are numbered as in gqlize-rs's
+//! `docs/gqlize-spec/mutations.md`.
+
+use sea_orm::sea_query::{Alias, Expr, ExprTrait};
+use sea_orm::{Condition, DatabaseConnection, DbBackend, TransactionTrait};
+use serde_json::{Map, Value};
+
+use crate::csv::upload::{in_file, resolve_tokens};
+use crate::csv::{CsvError, CsvOperation, ImportFile, ImportPlan, RowArgs};
+use crate::definition::RelationshipKind;
+use crate::entity::{Db, DynEntity, Find};
+use crate::model::Event;
+use crate::model::{Association, Model, Registry};
+use crate::permission::{Scope, ScopeOperation};
+use crate::read::{to_columns, to_fields, Deleted, ListQuery, Reader, Row};
+use crate::scope::{self, merge_where, ScopeCx};
+use crate::OrmError;
+
+/// Translates a projection's keys (gqlize's global ids) at the points ormize
+/// decodes them. The default leaves everything as it is.
+pub trait KeyTranslator: Send + Sync {
+    /// A `where` tree for `model` (nested filters too, against their target).
+    fn where_(&self, _model: &str, tree: &Value) -> Result<Value, OrmError> {
+        Ok(tree.clone())
+    }
+    /// The values of `model`'s primary and foreign keys in a create / update
+    /// input (B4).
+    fn input(
+        &self,
+        _model: &str,
+        input: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, OrmError> {
+        Ok(input.clone())
+    }
+}
+
+/// No translation (raw keys).
+pub struct RawKeys;
+impl KeyTranslator for RawKeys {}
+
+/// One `Mutation.models.<Model>(...)` call's arguments.
+#[derive(Debug, Clone, Default)]
+pub struct MutationArgs {
+    /// The `apply` argument: instance-method transforms to run on each
+    /// created or updated row.
+    pub apply: Option<Map<String, Value>>,
+    pub create: Vec<Value>,
+    pub update: Vec<Value>,
+    pub delete: Vec<Value>,
+    pub restore: Vec<Value>,
+    pub select: Vec<Value>,
+}
+
+/// The write side of the model layer.
+pub struct Writer<'a> {
+    pub registry: &'a Registry,
+    pub backend: DbBackend,
+    pub conn: &'a DatabaseConnection,
+    pub keys: &'a dyn KeyTranslator,
+    /// The request's row-level scope (`permission.scope`), if any.
+    pub scope: Option<&'a ScopeCx>,
+    /// The mutation's GraphQL arguments (handed to `before` / `after`).
+    pub args: Value,
+}
+
+impl Writer<'_> {
+    /// ormize `applyInstanceTransforms`: run the requested transforms in
+    /// order. On a create they write the values; on an update they see the
+    /// row and what they write joins the values.
+    fn apply_transforms(
+        &self,
+        m: &Model,
+        mut values: Map<String, Value>,
+        row: Option<&Row>,
+    ) -> Result<Map<String, Value>, OrmError> {
+        let Some(apply) = self.args.get("apply").and_then(|a| a.as_object()) else {
+            return Ok(values);
+        };
+        let mut target = match row {
+            Some(r) => r.clone(),
+            None => values.clone(),
+        };
+        let mut written = Map::new();
+        for (name, value) in apply {
+            if matches!(value, Value::Null | Value::Bool(false)) {
+                continue;
+            }
+            let f = m.methods.transforms.get(name).ok_or_else(|| {
+                OrmError::msg(format!(
+                    "ormize: instance-method transform \"{}.{name}\" is exposed but the model declares no such instance method.",
+                    m.name
+                ))
+            })?;
+            let args = if value == &Value::Bool(true) {
+                Value::Object(Map::new())
+            } else {
+                value.clone()
+            };
+            let result = f(crate::model::TransformCall {
+                args,
+                target: target.clone(),
+                context: self.context(),
+            })?;
+            if let Value::Object(o) = result {
+                for (k, v) in o {
+                    target.insert(k.clone(), v.clone());
+                    written.insert(k, v);
+                }
+            }
+        }
+        if row.is_none() {
+            return Ok(target);
+        }
+        values.extend(written);
+        Ok(values)
+    }
+}
+
+/// The scope operation each nested relationship verb is (ormize `VERB_OPERATIONS`).
+fn verb_operation(verb: &str) -> ScopeOperation {
+    match verb {
+        "create" => ScopeOperation::Create,
+        "delete" => ScopeOperation::Delete,
+        _ => ScopeOperation::Update,
+    }
+}
+
+/// The current time as Sequelize stamps it (millisecond precision).
+fn now() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+impl<'a> Writer<'a> {
+    fn reader(&self) -> Reader<'a> {
+        Reader {
+            registry: self.registry,
+            backend: self.backend,
+            vary: None,
+        }
+    }
+
+    fn model(&self, name: &str) -> Result<&'a Model, OrmError> {
+        self.reader().model(name)
+    }
+
+    /// One entry's transaction: a savepoint inside the request's RLS
+    /// transaction when there is one.
+    async fn begin(&self) -> Result<sea_orm::DatabaseTransaction, OrmError> {
+        match self.scope.and_then(|s| s.txn.as_ref()) {
+            Some(t) => Ok(t.begin().await?),
+            None => Ok(self.conn.begin().await?),
+        }
+    }
+
+    fn context(&self) -> Value {
+        self.scope.map(|s| s.context.clone()).unwrap_or(Value::Null)
+    }
+
+    /// `definition.before` on an input map.
+    fn before_map(
+        &self,
+        m: &Model,
+        event: Event,
+        values: Map<String, Value>,
+    ) -> Result<Map<String, Value>, OrmError> {
+        if m.methods.before.is_none() {
+            return Ok(values);
+        }
+        match m.before(event, Value::Object(values), &self.args, &self.context())? {
+            Value::Object(o) => Ok(o),
+            _ => Ok(Map::new()),
+        }
+    }
+
+    fn scope_active(&self) -> bool {
+        self.scope.is_some_and(|s| s.active())
+    }
+
+    /// `scopedWriteWhere` for a root write: `Ok(None)` when the scope denies
+    /// it (after `scopeMiss`), else the merged filter.
+    fn scoped_where(
+        &self,
+        model: &str,
+        op: ScopeOperation,
+        user: Option<Value>,
+    ) -> Result<Option<Option<Value>>, OrmError> {
+        let Some(sc) = self.scope.filter(|s| s.active()) else {
+            return Ok(Some(user));
+        };
+        match sc.write_where(self.registry, model, op, user)? {
+            Some(w) => Ok(Some(w)),
+            None => {
+                sc.miss(model, op)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// `assertRowsInScope`: the rows a write produced must still be inside the
+    /// read scope and the operation's scope, or the write is refused
+    /// (`ScopeEscapeError`, rolling the entry back).
+    async fn assert_in_scope(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        op: ScopeOperation,
+        rows: &[&Row],
+    ) -> Result<(), OrmError> {
+        let Some(sc) = self.scope.filter(|s| s.active()) else {
+            return Ok(());
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let m = self.model(model)?;
+        let ids: Vec<Value> = rows
+            .iter()
+            .map(|r| r.get(&m.primary_key).cloned().unwrap_or(Value::Null))
+            .collect();
+        let mut where_ = None;
+        if op != ScopeOperation::Create {
+            match sc.where_for(self.registry, model, ScopeOperation::Read)? {
+                Err(()) => return Err(scope::escape(model, op)),
+                Ok(w) => where_ = w,
+            }
+        }
+        let own = match sc.where_for(self.registry, model, op)? {
+            Err(()) => return Err(scope::escape(model, op)),
+            Ok(w) => w,
+        };
+        let own = match (op, own) {
+            (ScopeOperation::Create, Some(w)) => Some(scope::exclude_rows(
+                self.registry,
+                &w,
+                model,
+                model,
+                &m.primary_key,
+                &ids,
+            )),
+            (_, w) => w,
+        };
+        let Some(combined) = merge_where(where_, own.as_ref()) else {
+            return Ok(());
+        };
+        let found = self
+            .reader()
+            .count(
+                db,
+                model,
+                &ListQuery {
+                    where_: Some(combined),
+                    extra: Some(Self::pk_condition(m, rows)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if (found as usize) < ids.len() {
+            return Err(scope::escape(model, op));
+        }
+        Ok(())
+    }
+
+    /// A2 / A3 / A5 / A6: run every argument in the fixed order, each entry
+    /// in its own transaction; the first error stops the call.
+    /// The cached reads a write on `models` may have changed are gone: each
+    /// model's, and those of every model its relationship verbs reach.
+    pub async fn invalidate_cache(&self, models: &[&str]) {
+        if let Some(cache) = &self.registry.cache {
+            let mut tags: Vec<String> = models
+                .iter()
+                .flat_map(|m| crate::cache::write_tags(self.registry, m))
+                .collect();
+            tags.sort();
+            tags.dedup();
+            cache.invalidate(&tags).await;
+        }
+    }
+
+    pub async fn mutate(&self, model: &str, args: &MutationArgs) -> Result<Vec<Row>, OrmError> {
+        let out = self.mutate_entries(model, args).await;
+        self.invalidate_cache(&[model]).await;
+        out
+    }
+
+    async fn mutate_entries(&self, model: &str, args: &MutationArgs) -> Result<Vec<Row>, OrmError> {
+        let m = self.model(model)?;
+        // gqlize `processAfter` on every row an entry returned, entry by entry
+        let after = |rows: Vec<Row>, event: Event| -> Result<Vec<Row>, OrmError> {
+            if m.methods.after.is_none() {
+                return Ok(rows);
+            }
+            let mut out = Vec::new();
+            for r in rows {
+                if let Value::Object(o) =
+                    m.after(event, Value::Object(r), &self.args, &self.context())?
+                {
+                    out.push(o);
+                }
+            }
+            Ok(out)
+        };
+        let mut out = Vec::new();
+        for input in &args.create {
+            let txn = self.begin().await?;
+            let r = self.create(Db::Txn(&txn), model, input).await;
+            match r {
+                Ok(row) => {
+                    txn.commit().await?;
+                    // gqlize hands a create's `after` the entry's list of rows
+                    let rows: Vec<Value> = row.into_iter().map(Value::Object).collect();
+                    match m.methods.after.is_some() {
+                        false => {
+                            out.extend(rows.into_iter().filter_map(|r| r.as_object().cloned()))
+                        }
+                        true => match m.after(
+                            Event::MutationCreate,
+                            Value::Array(rows),
+                            &self.args,
+                            &self.context(),
+                        )? {
+                            Value::Array(a) => {
+                                out.extend(a.into_iter().filter_map(|r| r.as_object().cloned()))
+                            }
+                            Value::Object(o) => out.push(o),
+                            _ => {}
+                        },
+                    }
+                }
+                Err(e) => {
+                    txn.rollback().await.ok();
+                    return Err(e);
+                }
+            }
+        }
+        for (list, op) in [
+            (&args.update, 0),
+            (&args.delete, 1),
+            (&args.restore, 2),
+            (&args.select, 3),
+        ] {
+            for entry in list {
+                let txn = self.begin().await?;
+                let db = Db::Txn(&txn);
+                let r = match op {
+                    0 => self.update(db, model, entry).await,
+                    1 => self.delete(db, model, Some(entry)).await,
+                    2 => self.restore(db, model, Some(entry)).await,
+                    _ => self.select(db, model, entry).await,
+                };
+                match r {
+                    Ok(rows) => {
+                        txn.commit().await?;
+                        let event = if op == 1 {
+                            Event::MutationDelete
+                        } else {
+                            Event::MutationUpdate
+                        };
+                        out.extend(after(rows, event)?);
+                    }
+                    Err(e) => {
+                        txn.rollback().await.ok();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ----- CSV uploads ---------------------------------------------------------
+
+    /// One planned CSV row's write.
+    async fn csv_write(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        op: CsvOperation,
+        args: &RowArgs,
+    ) -> Result<Vec<Row>, OrmError> {
+        let empty = Value::Object(Map::new());
+        match op {
+            CsvOperation::Create => Ok(self
+                .create(db, model, args.input.as_ref().unwrap_or(&empty))
+                .await?
+                .into_iter()
+                .collect()),
+            CsvOperation::Update => {
+                let entry = serde_json::json!({
+                    "input": args.input.clone().unwrap_or(empty.clone()),
+                    "where": args.where_.clone().unwrap_or(empty),
+                });
+                self.update(db, model, &entry).await
+            }
+            CsvOperation::Delete => {
+                self.delete(db, model, Some(args.where_.as_ref().unwrap_or(&empty)))
+                    .await
+            }
+        }
+    }
+
+    fn csv_event(op: CsvOperation) -> Event {
+        match op {
+            CsvOperation::Create => Event::MutationCreate,
+            CsvOperation::Update => Event::MutationUpdate,
+            CsvOperation::Delete => Event::MutationDelete,
+        }
+    }
+
+    /// ormize `processCsv`'s writes: every planned row in one transaction, in
+    /// file order; an update or delete row that matches nothing fails the
+    /// upload (`CSV_ROW_NO_MATCH`). Each written row then gets `after`.
+    pub async fn write_csv(
+        &self,
+        model: &str,
+        op: CsvOperation,
+        rows: &[(usize, RowArgs)],
+    ) -> Result<Vec<Row>, CsvError> {
+        let plain = |e: OrmError| CsvError::plain(e.message);
+        let m = self.model(model).map_err(plain)?;
+        let txn = self.begin().await.map_err(plain)?;
+        let mut written = Vec::new();
+        for (row, args) in rows {
+            let r = match self.csv_write(Db::Txn(&txn), model, op, args).await {
+                Ok(r) => r,
+                Err(e) => {
+                    txn.rollback().await.ok();
+                    return Err(CsvError::row_failed(*row, &e));
+                }
+            };
+            if op != CsvOperation::Create && r.is_empty() {
+                txn.rollback().await.ok();
+                return Err(CsvError::new(
+                    "CSV_ROW_NO_MATCH",
+                    format!("Row {row}: no {model} matched its key columns"),
+                )
+                .at(*row));
+            }
+            written.extend(r);
+        }
+        txn.commit().await.map_err(|e| plain(e.into()))?;
+        self.invalidate_cache(&[model]).await;
+        if m.methods.after.is_none() {
+            return Ok(written);
+        }
+        let mut out = Vec::new();
+        for r in written {
+            if let Value::Object(o) = m
+                .after(
+                    Self::csv_event(op),
+                    Value::Object(r),
+                    &self.args,
+                    &self.context(),
+                )
+                .map_err(plain)?
+            {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// ormize `processCsvImport`'s writes: the files in plan order, in one
+    /// transaction, each reference token swapped for the id `ref_value`
+    /// gives the row it names just before its row is written. What each file
+    /// wrote, and every labelled row by label.
+    pub async fn write_import(
+        &self,
+        files: &[ImportFile<'_>],
+        plan: &ImportPlan,
+        ref_value: &(dyn Fn(&str, &Row) -> Value + Send + Sync),
+    ) -> Result<(Vec<Vec<Row>>, Vec<(String, String, Row)>), CsvError> {
+        let plain = |e: OrmError| CsvError::plain(e.message);
+        let txn = self.begin().await.map_err(plain)?;
+        let mut results: Vec<Vec<Row>> = vec![Vec::new(); files.len()];
+        let mut refs: Vec<(String, String, Row)> = Vec::new();
+        let mut ids: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        for &i in &plan.order {
+            let file = &files[i];
+            let writer = Writer {
+                registry: self.registry,
+                backend: self.backend,
+                conn: self.conn,
+                keys: self.keys,
+                scope: self.scope,
+                args: serde_json::json!({ "apply": file.request.apply.clone() }),
+            };
+            for planned in &plan.rows[i] {
+                let row = planned.row;
+                let lookup = |label: &str| ids.get(label).cloned().unwrap_or(Value::Null);
+                let step = async {
+                    let resolve = |v: &Option<Value>| -> Result<Option<Value>, CsvError> {
+                        v.as_ref()
+                            .map(|v| resolve_tokens(v, &plan.prefix, &lookup))
+                            .transpose()
+                    };
+                    let args = RowArgs {
+                        input: resolve(&planned.args.input)
+                            .map_err(|e| crate::csv::upload::at_row(e, row))?,
+                        where_: resolve(&planned.args.where_)
+                            .map_err(|e| crate::csv::upload::at_row(e, row))?,
+                    };
+                    let written = writer
+                        .csv_write(Db::Txn(&txn), &file.model, file.op, &args)
+                        .await
+                        .map_err(|e| CsvError::row_failed(row, &e))?;
+                    if file.op == CsvOperation::Update && written.is_empty() {
+                        return Err(CsvError::new(
+                            "CSV_ROW_NO_MATCH",
+                            format!("Row {row}: no {} matched its key columns", file.model),
+                        )
+                        .at(row));
+                    }
+                    Ok(written)
+                };
+                let written = match step.await {
+                    Ok(w) => w,
+                    Err(e) => {
+                        txn.rollback().await.ok();
+                        return Err(in_file(e, &file.name));
+                    }
+                };
+                if let Some(label) = &planned.label {
+                    if written.len() != 1 {
+                        txn.rollback().await.ok();
+                        return Err(in_file(
+                            CsvError::new(
+                                "CSV_ROW_INVALID",
+                                format!(
+                                    "Row {row}: the label \"{label}\" would name {} rows",
+                                    written.len()
+                                ),
+                            )
+                            .at(row)
+                            .column(crate::csv::header::CSV_REF),
+                            &file.name,
+                        ));
+                    }
+                    ids.insert(label.clone(), ref_value(&file.model, &written[0]));
+                    refs.push((label.clone(), file.model.clone(), written[0].clone()));
+                }
+                results[i].extend(written);
+            }
+        }
+        txn.commit().await.map_err(|e| plain(e.into()))?;
+        let models: Vec<&str> = files.iter().map(|f| f.model.as_str()).collect();
+        self.invalidate_cache(&models).await;
+        // the same `after` a model field's CSV rows get, per model
+        for (i, file) in files.iter().enumerate() {
+            let m = self.model(&file.model).map_err(plain)?;
+            for r in &results[i] {
+                m.after(
+                    Self::csv_event(file.op),
+                    Value::Object(r.clone()),
+                    &self.args,
+                    &self.context(),
+                )
+                .map_err(plain)?;
+            }
+        }
+        Ok((results, refs))
+    }
+
+    // ----- inputs ------------------------------------------------------------
+
+    /// B1 `processInputs`: model fields in field order, present in the input
+    /// and structurally writable.
+    fn process_inputs(
+        &self,
+        m: &Model,
+        input: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, OrmError> {
+        let mut out = Map::new();
+        for (name, f) in &m.fields {
+            let Some(v) = input.get(name) else { continue };
+            let writable = f.writable == Some(true) || !(f.primary_key || f.foreign_key);
+            if writable {
+                out.insert(name.clone(), v.clone());
+            }
+        }
+        // `override.<field>.input`, for every override (given or not)
+        for (name, f) in &m.methods.override_input {
+            if let Some(v) = f(out.get(name), &self.args, &self.context())? {
+                out.insert(name.clone(), v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// C7 validation: `notNull Violation: <Model>.<field> cannot be null`.
+    fn validate_not_null(
+        &self,
+        m: &Model,
+        values: &Map<String, Value>,
+        creating: bool,
+    ) -> Result<(), OrmError> {
+        let mut errs = Vec::new();
+        for f in m.fields.values() {
+            if !f.ddl_not_null || f.auto_increment {
+                continue;
+            }
+            if m.definition.options.timestamps
+                && matches!(f.name.as_str(), "createdAt" | "updatedAt")
+            {
+                continue;
+            }
+            let violates = match values.get(&f.name) {
+                Some(Value::Null) => true,
+                Some(_) => false,
+                None => creating && !f.auto_populated,
+            };
+            if violates {
+                errs.push(format!(
+                    "notNull Violation: {}.{} cannot be null",
+                    m.name, f.name
+                ));
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(OrmError::msg(errs.join(",\n")))
+        }
+    }
+
+    fn has_timestamps(m: &Model) -> bool {
+        m.definition.options.timestamps && m.field("updatedAt").is_some()
+    }
+
+    fn pk_condition(m: &Model, rows: &[&Row]) -> Condition {
+        if m.primary_keys.len() > 1 {
+            // a composite key: (a = 1 AND b = 2) OR ...
+            let mut any = Condition::any();
+            for r in rows {
+                let mut all = Condition::all();
+                for k in &m.primary_keys {
+                    let col = &m.field(k).expect("pk").column;
+                    all = all.add(
+                        Expr::col(Alias::new(col)).eq(json_expr(r.get(k).unwrap_or(&Value::Null))),
+                    );
+                }
+                any = any.add(all);
+            }
+            if rows.is_empty() {
+                return Condition::all().add(Expr::cust("0 = 1"));
+            }
+            return any;
+        }
+        let pk = &m.field(&m.primary_key).expect("pk").column;
+        let vals: Vec<sea_orm::sea_query::SimpleExpr> = rows
+            .iter()
+            .map(|r| json_expr(r.get(&m.primary_key).unwrap_or(&Value::Null)))
+            .collect();
+        Condition::all().add(Expr::col(Alias::new(pk)).is_in(vals))
+    }
+
+    /// `UPDATE <m> SET <values> [, updatedAt = now] WHERE pk IN (rows)`.
+    async fn update_rows(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        rows: &[&Row],
+        mut values: Map<String, Value>,
+    ) -> Result<(), OrmError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if Self::has_timestamps(m) {
+            values.insert("updatedAt".into(), Value::String(now()));
+        }
+        let cols = to_columns(m, &values);
+        self.reader()
+            .entity(m)?
+            .update(db, cols, Self::pk_condition(m, rows))
+            .await?;
+        Ok(())
+    }
+
+    // ----- create (C) ----------------------------------------------------------
+
+    pub async fn create(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        input: &Value,
+    ) -> Result<Option<Row>, OrmError> {
+        let row = self.create_unchecked(db, model, input, true).await?;
+        if let Some(r) = &row {
+            self.assert_in_scope(db, model, ScopeOperation::Create, &[r])
+                .await?;
+        }
+        Ok(row)
+    }
+
+    /// A create without its scope re-check: a nested create under a parent
+    /// can only satisfy a scope that follows its link once the link exists,
+    /// so its caller checks after linking (ormize's create deferral).
+    async fn create_unchecked(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        input: &Value,
+        root: bool,
+    ) -> Result<Option<Row>, OrmError> {
+        let m = self.model(model)?;
+        let mut forced = None;
+        if let Some(sc) = self.scope.filter(|s| s.active()) {
+            match sc.resolve(self.registry, model, ScopeOperation::Create)? {
+                Scope::Deny => {
+                    sc.miss(model, ScopeOperation::Create)?;
+                    return Ok(None);
+                }
+                Scope::Filter { set, .. } => forced = set,
+                Scope::Unscoped => {}
+            }
+        }
+        let raw = input.as_object().cloned().unwrap_or_default();
+        let mut values = self.process_inputs(m, &raw)?;
+        values = self.keys.input(model, &values)?;
+        // the `set` half of a scope: values it forces (a client value that
+        // disagrees is a forged request, refused)
+        if let Some(forced) = forced {
+            for (k, v) in forced {
+                if values.get(&k).is_some_and(|x| !x.is_null() && x != &v) {
+                    return Err(scope::denied(model, ScopeOperation::Create));
+                }
+                values.insert(k, v);
+            }
+        }
+        values = self.before_map(m, Event::MutationCreate, values)?;
+        if root {
+            // `apply` is the root mutation's argument
+            values = self.apply_transforms(m, values, None)?;
+        }
+        if values.is_empty() {
+            // C6: nothing to insert, no nested writes
+            return Ok(None);
+        }
+        if Self::has_timestamps(m) {
+            let n = now();
+            let created_given = values
+                .get("createdAt")
+                .is_some_and(|v| !matches!(v, Value::Null) && v != "");
+            if !created_given {
+                values.insert("createdAt".into(), Value::String(n.clone()));
+            }
+            values.insert("updatedAt".into(), Value::String(n));
+        }
+        // Sequelize `save()`: validate (between the validate hooks), then
+        // `beforeCreate` / `beforeSave`, insert, `afterCreate` / `afterSave`
+        let hooked = !m.methods.hooks.is_empty();
+        if hooked {
+            let mut inst = Value::Object(values);
+            m.run_hooks(&["beforeValidate"], &mut inst)?;
+            values = inst.as_object().cloned().unwrap_or_default();
+        }
+        self.validate_not_null(m, &values, true)?;
+        if hooked {
+            let mut inst = Value::Object(values);
+            m.run_hooks(&["afterValidate", "beforeCreate", "beforeSave"], &mut inst)?;
+            values = inst
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(k, _)| m.field(k).is_some())
+                .collect();
+        }
+        let inserted = self
+            .reader()
+            .entity(m)?
+            .insert(db, to_columns(m, &values))
+            .await?;
+        let mut row = to_fields(m, inserted);
+        if hooked {
+            let mut inst = Value::Object(row);
+            m.run_hooks(&["afterCreate", "afterSave"], &mut inst)?;
+            row = inst.as_object().cloned().unwrap_or_default();
+        }
+        self.relationships(db, model, &mut row, &raw).await?;
+        Ok(Some(row))
+    }
+
+    // ----- update (D) ----------------------------------------------------------
+
+    pub async fn update(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        entry: &Value,
+    ) -> Result<Vec<Row>, OrmError> {
+        let m = self.model(model)?;
+        let input = entry
+            .get("input")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let decoded = self.keys.input(model, &input)?;
+        let decoded = self.before_map(m, Event::MutationUpdate, decoded)?;
+        let where_ = match entry.get("where") {
+            Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
+            _ => None,
+        };
+        let Some(where_) = self.scoped_where(model, ScopeOperation::Update, where_)? else {
+            return Ok(Vec::new());
+        };
+        let limit = entry.get("limit").and_then(|l| l.as_u64());
+        let mut rows = self
+            .reader()
+            .list(
+                db,
+                model,
+                &ListQuery {
+                    where_,
+                    limit,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let base_values = self.process_inputs(m, &decoded)?;
+        let hooked = !m.methods.hooks.is_empty();
+        for row in rows.iter_mut() {
+            let values = self.apply_transforms(m, base_values.clone(), Some(row))?;
+            if hooked && !values.is_empty() {
+                // Sequelize `instance.update`: set, validate, `beforeUpdate` /
+                // `beforeSave` (whose changes are written too), write when a
+                // field changed, then `afterUpdate` / `afterSave`
+                let mut inst = row.clone();
+                inst.extend(values.clone());
+                let mut inst = Value::Object(inst);
+                m.run_hooks(&["beforeValidate"], &mut inst)?;
+                let changed_now = changed_fields(m, row, &inst);
+                self.validate_not_null(m, &changed_now, false)?;
+                m.run_hooks(&["afterValidate", "beforeUpdate", "beforeSave"], &mut inst)?;
+                let changed = changed_fields(m, row, &inst);
+                if changed.is_empty() {
+                    continue;
+                }
+                let snapshot = row.clone();
+                self.update_rows(db, m, &[&snapshot], changed.clone())
+                    .await?;
+                for (k, v) in changed {
+                    row.insert(k, v);
+                }
+                if Self::has_timestamps(m) {
+                    if let Some(fresh) = self
+                        .reader()
+                        .by_pk(db, model, &snapshot[&m.primary_key])
+                        .await?
+                    {
+                        row.insert("updatedAt".into(), fresh["updatedAt"].clone());
+                    }
+                }
+                let mut inst = Value::Object(row.clone());
+                m.run_hooks(&["afterUpdate", "afterSave"], &mut inst)?;
+                *row = inst.as_object().cloned().unwrap_or_default();
+                continue;
+            }
+            // D5: only changed fields are written
+            let changed: Map<String, Value> = values
+                .iter()
+                .filter(|(k, v)| !same(row.get(*k), v, m, k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !changed.is_empty() {
+                self.validate_not_null(m, &changed, false)?;
+                let snapshot = row.clone();
+                self.update_rows(db, m, &[&snapshot], changed.clone())
+                    .await?;
+                for (k, v) in changed {
+                    row.insert(k, v);
+                }
+                if Self::has_timestamps(m) {
+                    if let Some(fresh) = self
+                        .reader()
+                        .by_pk(db, model, &snapshot[&m.primary_key])
+                        .await?
+                    {
+                        row.insert("updatedAt".into(), fresh["updatedAt"].clone());
+                    }
+                }
+            }
+        }
+        for row in rows.iter_mut() {
+            self.relationships(db, model, row, &input).await?;
+        }
+        let refs: Vec<&Row> = rows.iter().collect();
+        self.assert_in_scope(db, model, ScopeOperation::Update, &refs)
+            .await?;
+        Ok(rows)
+    }
+
+    // ----- delete / restore / select (E) --------------------------------------
+
+    pub async fn delete(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        where_: Option<&Value>,
+    ) -> Result<Vec<Row>, OrmError> {
+        let m = self.model(model)?;
+        let where_ = match where_ {
+            Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
+            _ => None,
+        };
+        let Some(where_) = self.scoped_where(model, ScopeOperation::Delete, where_)? else {
+            return Ok(Vec::new());
+        };
+        let mut rows = self
+            .reader()
+            .list(
+                db,
+                model,
+                &ListQuery {
+                    where_,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        for row in rows.iter_mut() {
+            m.before(
+                Event::MutationDelete,
+                Value::Object(row.clone()),
+                &self.args,
+                &self.context(),
+            )?;
+            let mut inst = Value::Object(row.clone());
+            m.run_hooks(&["beforeDestroy"], &mut inst)?;
+            let snapshot = row.clone();
+            if m.soft_deletes() {
+                let n = now();
+                let mut values = Map::new();
+                values.insert("deletedAt".into(), Value::String(n.clone()));
+                self.update_rows(db, m, &[&snapshot], values).await?;
+                row.insert("deletedAt".into(), Value::String(n.clone()));
+                if Self::has_timestamps(m) {
+                    row.insert("updatedAt".into(), Value::String(n));
+                }
+            } else {
+                self.reader()
+                    .entity(m)?
+                    .delete(db, Self::pk_condition(m, &[&snapshot]))
+                    .await?;
+            }
+            let mut inst = Value::Object(row.clone());
+            m.run_hooks(&["afterDestroy"], &mut inst)?;
+            *row = inst.as_object().cloned().unwrap_or_default();
+        }
+        Ok(rows)
+    }
+
+    pub async fn restore(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        where_: Option<&Value>,
+    ) -> Result<Vec<Row>, OrmError> {
+        let m = self.model(model)?;
+        if !m.soft_deletes() {
+            return Err(OrmError::msg(format!(
+                "restore is not available for {model}: the model does not soft delete"
+            )));
+        }
+        let where_ = match where_ {
+            Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
+            _ => None,
+        };
+        let Some(where_) = self.scoped_where(model, ScopeOperation::Update, where_)? else {
+            return Ok(Vec::new());
+        };
+        let mut rows = self
+            .reader()
+            .list(
+                db,
+                model,
+                &ListQuery {
+                    where_,
+                    deleted: Deleted::Only,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        for row in rows.iter_mut() {
+            m.before(
+                Event::MutationUpdate,
+                Value::Object(row.clone()),
+                &self.args,
+                &self.context(),
+            )?;
+            let mut inst = Value::Object(row.clone());
+            m.run_hooks(&["beforeRestore"], &mut inst)?;
+            let snapshot = row.clone();
+            let mut values = Map::new();
+            values.insert("deletedAt".into(), Value::Null);
+            self.update_rows(db, m, &[&snapshot], values).await?;
+            row.insert("deletedAt".into(), Value::Null);
+            if Self::has_timestamps(m) {
+                row.insert("updatedAt".into(), Value::String(now()));
+            }
+            let mut inst = Value::Object(row.clone());
+            m.run_hooks(&["afterRestore"], &mut inst)?;
+            *row = inst.as_object().cloned().unwrap_or_default();
+        }
+        let refs: Vec<&Row> = rows.iter().collect();
+        self.assert_in_scope(db, model, ScopeOperation::Update, &refs)
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn select(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        entry: &Value,
+    ) -> Result<Vec<Row>, OrmError> {
+        let where_ = match entry.get("where") {
+            Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
+            _ => None,
+        };
+        let Some(where_) = self.scoped_where(model, ScopeOperation::Update, where_)? else {
+            return Ok(Vec::new());
+        };
+        let limit = entry.get("limit").and_then(|l| l.as_u64());
+        let mut rows = self
+            .reader()
+            .list(
+                db,
+                model,
+                &ListQuery {
+                    where_,
+                    limit,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let input = entry.get("input").and_then(|v| v.as_object()).cloned();
+        if let Some(input) = input {
+            for row in rows.iter_mut() {
+                self.relationships(db, model, row, &input).await?;
+            }
+        }
+        Ok(rows)
+    }
+
+    // ----- relationship mutations (F) ------------------------------------------
+
+    /// F0: associations in registration order, verbs in a fixed order.
+    pub async fn relationships(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        row: &mut Row,
+        input: &Map<String, Value>,
+    ) -> Result<(), OrmError> {
+        let m = self.model(model)?;
+        for (name, assoc) in &m.associations {
+            let Some(rel_input) = input.get(name) else {
+                continue;
+            };
+            let Some(rel) = rel_input.as_object() else {
+                continue;
+            };
+            let truthy = |k: &str| rel.get(k).is_some_and(is_truthy);
+            let present = |k: &str| rel.get(k).is_some_and(|v| !matches!(v, Value::Null));
+            for verb in [
+                "create", "update", "delete", "remove", "add", "set", "restore", "select",
+            ] {
+                let wanted = match verb {
+                    "create" | "update" | "delete" | "add" => truthy(verb),
+                    _ => present(verb),
+                };
+                if !wanted {
+                    continue;
+                }
+                // the target's scope for this verb, and (to reach an existing
+                // row at all) its read scope
+                let Some(sw) = self.verb_scope(&assoc.target, verb)? else {
+                    continue;
+                };
+                let v = &rel[verb];
+                match verb {
+                    "create" => self.rel_create(db, m, assoc, row, v).await?,
+                    "update" => self.rel_update(db, m, assoc, row, v, &sw).await?,
+                    "delete" => self.rel_delete(db, m, assoc, row, v, input, &sw).await?,
+                    "remove" => self.rel_remove(db, m, assoc, row, v, &sw).await?,
+                    "add" => self.rel_add(db, m, assoc, row, v, &sw).await?,
+                    "set" => self.rel_set(db, m, assoc, row, v, &sw).await?,
+                    "restore" => self.rel_restore(db, m, assoc, row, v, &sw).await?,
+                    _ => self.rel_select(db, m, assoc, row, v, &sw).await?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A nested verb's scope filter on its target: `Ok(None)` when denied
+    /// (after `scopeMiss`), `Ok(Some(None))` when unscoped.
+    fn verb_scope(&self, target: &str, verb: &str) -> Result<Option<Option<Value>>, OrmError> {
+        let Some(sc) = self.scope.filter(|s| s.active()) else {
+            return Ok(Some(None));
+        };
+        let op = verb_operation(verb);
+        let Ok(own) = sc.where_for(self.registry, target, op)? else {
+            sc.miss(target, op)?;
+            return Ok(None);
+        };
+        if op == ScopeOperation::Create {
+            return Ok(Some(None));
+        }
+        let Ok(read) = sc.where_for(self.registry, target, ScopeOperation::Read)? else {
+            sc.miss(target, op)?;
+            return Ok(None);
+        };
+        Ok(Some(merge_where(read, own.as_ref())))
+    }
+
+    /// `assertLinkInScope`: after `add` / `set` re-point a key, the row whose
+    /// key moved must still be inside its update scope.
+    async fn assert_link(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &Row,
+        targets: &[&Row],
+    ) -> Result<(), OrmError> {
+        if assoc.kind == RelationshipKind::BelongsTo {
+            return self
+                .assert_in_scope(db, &m.name, ScopeOperation::Update, &[row])
+                .await;
+        }
+        self.assert_in_scope(db, &assoc.target, ScopeOperation::Update, targets)
+            .await
+    }
+
+    // ----- belongsToMany links -------------------------------------------------
+
+    /// The join table's entity, and the join model when it is registered.
+    fn join_entity(
+        &self,
+        assoc: &Association,
+    ) -> Result<(std::sync::Arc<dyn DynEntity>, Option<&'a Model>), OrmError> {
+        if assoc.through_model {
+            let jm = self.model(assoc.through.as_deref().unwrap_or_default())?;
+            return Ok((self.reader().entity(jm)?, Some(jm)));
+        }
+        let j = assoc
+            .join
+            .as_ref()
+            .ok_or_else(|| OrmError::msg(format!("`{}` has no join table", assoc.name)))?;
+        let e = j.entity.as_ref().ok_or_else(|| {
+            OrmError::msg(format!("join table `{}` has no SeaORM entity", j.table))
+        })?;
+        Ok((e.0.clone(), None))
+    }
+
+    /// `fk = <row's key> [AND other IN (keys)]` on the join table.
+    fn link_where(
+        &self,
+        assoc: &Association,
+        row: &Row,
+        keys: Option<&[Value]>,
+    ) -> Result<Condition, OrmError> {
+        let (_, fk, other) = assoc
+            .join_columns(self.registry)
+            .ok_or_else(|| OrmError::msg("no join table"))?;
+        let src = row.get(&assoc.source_key).cloned().unwrap_or(Value::Null);
+        let mut c = Condition::all().add(Expr::col(Alias::new(&fk)).eq(json_expr(&src)));
+        if let Some(keys) = keys {
+            c = c.add(
+                Expr::col(Alias::new(&other)).is_in(keys.iter().map(json_expr).collect::<Vec<_>>()),
+            );
+        }
+        Ok(c)
+    }
+
+    /// The target keys `row` is linked to.
+    async fn linked_keys(
+        &self,
+        db: Db<'_>,
+        assoc: &Association,
+        row: &Row,
+    ) -> Result<Vec<Value>, OrmError> {
+        let (entity, _) = self.join_entity(assoc)?;
+        let (_, _, other) = assoc.join_columns(self.registry).expect("join");
+        let rows = entity
+            .find(
+                db,
+                Find {
+                    condition: self.link_where(assoc, row, None)?,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.get(&other).cloned())
+            .collect())
+    }
+
+    /// Sequelize `addMultiple`: link every target not yet linked; with
+    /// `through`, write those columns on the join row (new or existing).
+    async fn add_links(
+        &self,
+        db: Db<'_>,
+        assoc: &Association,
+        row: &Row,
+        targets: &[Row],
+        through: Option<&Map<String, Value>>,
+    ) -> Result<(), OrmError> {
+        let (entity, join_model) = self.join_entity(assoc)?;
+        let (_, fk, other) = assoc.join_columns(self.registry).expect("join");
+        let t = self.model(&assoc.target)?;
+        let tk = assoc
+            .target_key
+            .clone()
+            .unwrap_or_else(|| t.primary_key.clone());
+        let linked = self.linked_keys(db, assoc, row).await?;
+        // `through` values in join columns (keys never)
+        let through_cols: Map<String, Value> = match (through, join_model) {
+            (Some(th), Some(jm)) => {
+                let mut v = self.process_inputs(jm, th)?;
+                v.remove(&assoc.foreign_key);
+                if let Some(o) = &assoc.other_key {
+                    v.remove(o);
+                }
+                to_columns(jm, &v)
+            }
+            _ => Map::new(),
+        };
+        let src = row.get(&assoc.source_key).cloned().unwrap_or(Value::Null);
+        let mut seen: Vec<Value> = Vec::new();
+        for target in targets {
+            let key = target.get(&tk).cloned().unwrap_or(Value::Null);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            if linked.contains(&key) {
+                if !through_cols.is_empty() {
+                    entity
+                        .update(
+                            db,
+                            through_cols.clone(),
+                            self.link_where(assoc, row, Some(std::slice::from_ref(&key)))?,
+                        )
+                        .await?;
+                }
+                continue;
+            }
+            let mut cols = through_cols.clone();
+            cols.insert(fk.clone(), src.clone());
+            cols.insert(other.clone(), key);
+            if let Some((created, updated)) = assoc.join.as_ref().and_then(|j| j.timestamps.clone())
+            {
+                let n = Value::String(now());
+                cols.insert(created, n.clone());
+                cols.insert(updated, n);
+            }
+            entity.insert(db, cols).await?;
+        }
+        Ok(())
+    }
+
+    /// Unlink `keys` (all links when `None`).
+    async fn remove_links(
+        &self,
+        db: Db<'_>,
+        assoc: &Association,
+        row: &Row,
+        keys: Option<&[Value]>,
+    ) -> Result<(), OrmError> {
+        if keys.is_some_and(|k| k.is_empty()) {
+            return Ok(());
+        }
+        let (entity, _) = self.join_entity(assoc)?;
+        entity
+            .delete(db, self.link_where(assoc, row, keys)?)
+            .await?;
+        Ok(())
+    }
+
+    /// Split a `belongsToMany` link entry: through mode takes `{where, through}`.
+    fn link_entry(assoc: &Association, entry: &Value) -> (Value, Option<Map<String, Value>>) {
+        if assoc.is_btm() && assoc.through_model {
+            if let Some(o) = entry.as_object() {
+                if o.keys().all(|k| k == "where" || k == "through") {
+                    return (
+                        o.get("where").cloned().unwrap_or(Value::Null),
+                        o.get("through").and_then(|t| t.as_object()).cloned(),
+                    );
+                }
+            }
+        }
+        (entry.clone(), None)
+    }
+
+    fn target_keys(&self, assoc: &Association, rows: &[Row]) -> Result<Vec<Value>, OrmError> {
+        let t = self.model(&assoc.target)?;
+        let tk = assoc
+            .target_key
+            .clone()
+            .unwrap_or_else(|| t.primary_key.clone());
+        Ok(rows.iter().filter_map(|r| r.get(&tk).cloned()).collect())
+    }
+
+    fn singular(assoc: &Association) -> bool {
+        matches!(
+            assoc.kind,
+            RelationshipKind::BelongsTo | RelationshipKind::HasOne
+        )
+    }
+
+    /// The relationship getter: the target rows related to `row`, filtered.
+    async fn related(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &Row,
+        where_: Option<Value>,
+        deleted: Deleted,
+    ) -> Result<Vec<Row>, OrmError> {
+        let Some(link) = self.reader().related_condition(m, &assoc.name, row)? else {
+            return Ok(Vec::new());
+        };
+        let limit = if Self::singular(assoc) { Some(1) } else { None };
+        self.reader()
+            .list(
+                db,
+                &assoc.target,
+                &ListQuery {
+                    where_,
+                    extra: Some(link),
+                    limit,
+                    deleted,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    /// A nested verb's filter: the client's (decoded), then the scope.
+    fn verb_where(
+        &self,
+        target: &str,
+        w: Option<&Value>,
+        sw: &Option<Value>,
+    ) -> Result<Option<Value>, OrmError> {
+        let user = match w {
+            Some(w) => self.decode_where(target, w)?,
+            None => None,
+        };
+        Ok(merge_where(user, sw.as_ref()))
+    }
+
+    fn decode_where(&self, target: &str, w: &Value) -> Result<Option<Value>, OrmError> {
+        if matches!(w, Value::Null) {
+            Ok(None)
+        } else {
+            Ok(Some(self.keys.where_(target, w)?))
+        }
+    }
+
+    /// Point `row` (the parent) at `target` through `assoc` (or unlink with `None`).
+    async fn link_one(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &mut Row,
+        target: Option<&Row>,
+    ) -> Result<(), OrmError> {
+        let t = self.model(&assoc.target)?;
+        match assoc.kind {
+            RelationshipKind::BelongsTo => {
+                let new = target
+                    .map(|r| r.get(&assoc.source_key).cloned().unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null);
+                if row.get(&assoc.foreign_key) == Some(&new) {
+                    return Ok(());
+                }
+                let mut values = Map::new();
+                values.insert(assoc.foreign_key.clone(), new.clone());
+                let snapshot = row.clone();
+                self.update_rows(db, m, &[&snapshot], values).await?;
+                row.insert(assoc.foreign_key.clone(), new);
+            }
+            RelationshipKind::HasOne => {
+                let key = row.get(&assoc.source_key).cloned().unwrap_or(Value::Null);
+                let current = self
+                    .related(db, m, assoc, row, None, Deleted::Exclude)
+                    .await?;
+                for old in &current {
+                    if target.is_none_or(|n| n.get(&t.primary_key) != old.get(&t.primary_key)) {
+                        let mut v = Map::new();
+                        v.insert(assoc.foreign_key.clone(), Value::Null);
+                        self.update_rows(db, t, &[old], v).await?;
+                    }
+                }
+                if let Some(n) = target {
+                    let mut v = Map::new();
+                    v.insert(assoc.foreign_key.clone(), key);
+                    self.update_rows(db, t, &[n], v).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Set the foreign key of `children` to `row`'s key (hasMany add / link).
+    async fn link_many(
+        &self,
+        db: Db<'_>,
+        assoc: &Association,
+        row: &Row,
+        children: &[&Row],
+    ) -> Result<(), OrmError> {
+        let t = self.model(&assoc.target)?;
+        let mut v = Map::new();
+        v.insert(
+            assoc.foreign_key.clone(),
+            row.get(&assoc.source_key).cloned().unwrap_or(Value::Null),
+        );
+        self.update_rows(db, t, children, v).await
+    }
+
+    async fn rel_create(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &mut Row,
+        v: &Value,
+    ) -> Result<(), OrmError> {
+        let t = self.model(&assoc.target)?;
+        for item in as_list(v) {
+            // applyCreate runs the target's `before` on the raw entry too
+            let item = match (&t.methods.before, item) {
+                (Some(_), Value::Object(o)) => {
+                    Value::Object(self.before_map(t, Event::MutationCreate, o)?)
+                }
+                (_, other) => other,
+            };
+            let created = Box::pin(self.create_unchecked(db, &assoc.target, &item, false)).await?;
+            match assoc.kind {
+                RelationshipKind::HasMany => {
+                    if let Some(c) = &created {
+                        self.link_many(db, assoc, row, &[c]).await?;
+                    }
+                }
+                RelationshipKind::BelongsToMany => {
+                    if let Some(c) = &created {
+                        self.add_links(db, assoc, row, std::slice::from_ref(c), None)
+                            .await?;
+                    }
+                }
+                _ => self.link_one(db, m, assoc, row, created.as_ref()).await?,
+            }
+            if let Some(c) = &created {
+                // the create's re-check, now that the link exists
+                let pk = &self.model(&assoc.target)?.primary_key;
+                let fresh = self
+                    .reader()
+                    .by_pk(db, &assoc.target, &c[pk])
+                    .await?
+                    .unwrap_or_else(|| c.clone());
+                self.assert_in_scope(db, &assoc.target, ScopeOperation::Create, &[&fresh])
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn rel_update(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &Row,
+        v: &Value,
+        sw: &Option<Value>,
+    ) -> Result<(), OrmError> {
+        let t = self.model(&assoc.target)?;
+        for entry in as_list(v) {
+            let where_ = self.verb_where(&assoc.target, entry.get("where"), sw)?;
+            let input = entry
+                .get("input")
+                .and_then(|i| i.as_object())
+                .cloned()
+                .unwrap_or_default();
+            // F3: nested update does not decode ids in the input values;
+            // the target's `before` gets the raw input and its answer is
+            // written
+            let values = if t.methods.before.is_some() {
+                let i = self.before_map(t, Event::MutationUpdate, input.clone())?;
+                self.process_inputs(t, &i)?
+            } else {
+                self.process_inputs(t, &input)?
+            };
+            let mut targets = self
+                .related(db, m, assoc, row, where_, Deleted::Exclude)
+                .await?;
+            for target in targets.iter_mut() {
+                let changed: Map<String, Value> = values
+                    .iter()
+                    .filter(|(k, val)| !same(target.get(*k), val, t, k))
+                    .map(|(k, val)| (k.clone(), val.clone()))
+                    .collect();
+                if !changed.is_empty() {
+                    let snapshot = target.clone();
+                    self.update_rows(db, t, &[&snapshot], changed.clone())
+                        .await?;
+                    for (k, val) in changed {
+                        target.insert(k, val);
+                    }
+                }
+                Box::pin(self.relationships(db, &assoc.target, target, &input)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    // the verb's arguments plus the parent's input and the verb's scope
+    #[allow(clippy::too_many_arguments)]
+    async fn rel_delete(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &Row,
+        v: &Value,
+        parent_input: &Map<String, Value>,
+        sw: &Option<Value>,
+    ) -> Result<(), OrmError> {
+        for f in as_list(v) {
+            let where_ = self.verb_where(&assoc.target, Some(&f), sw)?;
+            let mut targets = self
+                .related(db, m, assoc, row, where_, Deleted::Exclude)
+                .await?;
+            if targets.is_empty() {
+                continue;
+            }
+            for target in targets.iter_mut() {
+                Box::pin(self.relationships(db, &assoc.target, target, parent_input)).await?;
+            }
+            // F4: a root delete of every target row matching `f`
+            Box::pin(self.delete(db, &assoc.target, Some(&f))).await?;
+        }
+        Ok(())
+    }
+
+    async fn rel_remove(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &mut Row,
+        v: &Value,
+        sw: &Option<Value>,
+    ) -> Result<(), OrmError> {
+        if Self::singular(assoc) {
+            if v == &Value::Bool(true) {
+                self.link_one(db, m, assoc, row, None).await?;
+            }
+            return Ok(());
+        }
+        let t = self.model(&assoc.target)?;
+        for f in as_list(v) {
+            let where_ = self.verb_where(&assoc.target, Some(&f), sw)?;
+            let found = self
+                .reader()
+                .list(
+                    db,
+                    &assoc.target,
+                    &ListQuery {
+                        where_,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if assoc.is_btm() {
+                let keys = self.target_keys(assoc, &found)?;
+                self.remove_links(db, assoc, row, Some(&keys)).await?;
+                continue;
+            }
+            let key = row.get(&assoc.source_key).cloned().unwrap_or(Value::Null);
+            let linked: Vec<&Row> = found
+                .iter()
+                .filter(|r| r.get(&assoc.foreign_key) == Some(&key))
+                .collect();
+            let mut values = Map::new();
+            values.insert(assoc.foreign_key.clone(), Value::Null);
+            self.update_rows(db, t, &linked, values).await?;
+        }
+        Ok(())
+    }
+
+    async fn rel_add(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &Row,
+        v: &Value,
+        sw: &Option<Value>,
+    ) -> Result<(), OrmError> {
+        for entry in as_list(v) {
+            let (f, through) = Self::link_entry(assoc, &entry);
+            let where_ = self.verb_where(&assoc.target, Some(&f), sw)?;
+            let found = self
+                .reader()
+                .list(
+                    db,
+                    &assoc.target,
+                    &ListQuery {
+                        where_,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if assoc.is_btm() {
+                // a join row is the source's to write: nothing of the
+                // target's moved (gqlize scopes it as the source's write)
+                self.add_links(db, assoc, row, &found, through.as_ref())
+                    .await?;
+                continue;
+            }
+            let refs: Vec<&Row> = found.iter().collect();
+            self.link_many(db, assoc, row, &refs).await?;
+            let fresh = self.refetch(db, &assoc.target, &found).await?;
+            let refs: Vec<&Row> = fresh.iter().collect();
+            self.assert_link(db, m, assoc, row, &refs).await?;
+        }
+        Ok(())
+    }
+
+    async fn rel_set(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &mut Row,
+        v: &Value,
+        sw: &Option<Value>,
+    ) -> Result<(), OrmError> {
+        let t = self.model(&assoc.target)?;
+        if Self::singular(assoc) {
+            let where_ = self.verb_where(&assoc.target, Some(v), sw)?;
+            let found = self
+                .reader()
+                .list(
+                    db,
+                    &assoc.target,
+                    &ListQuery {
+                        where_,
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            self.link_one(db, m, assoc, row, found.first()).await?;
+            let fresh = self.refetch(db, &assoc.target, &found).await?;
+            let refs: Vec<&Row> = fresh.iter().collect();
+            return self.assert_link(db, m, assoc, row, &refs).await;
+        }
+        let mut all: Vec<Row> = Vec::new();
+        let mut entries: Vec<LinkRows> = Vec::new();
+        for entry in as_list(v) {
+            let (f, through) = Self::link_entry(assoc, &entry);
+            let where_ = self.verb_where(&assoc.target, Some(&f), sw)?;
+            let rows = self
+                .reader()
+                .list(
+                    db,
+                    &assoc.target,
+                    &ListQuery {
+                        where_,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            all.extend(rows.iter().cloned());
+            entries.push((rows, through));
+        }
+        if assoc.is_btm() {
+            if entries.iter().any(|(_, t)| t.is_some()) {
+                // with `through`: clear every link, then add entry by entry
+                self.remove_links(db, assoc, row, None).await?;
+                for (rows, through) in &entries {
+                    self.add_links(db, assoc, row, rows, through.as_ref())
+                        .await?;
+                }
+            } else {
+                let keep = self.target_keys(assoc, &all)?;
+                let linked = self.linked_keys(db, assoc, row).await?;
+                let drop: Vec<Value> = linked.into_iter().filter(|k| !keep.contains(k)).collect();
+                self.remove_links(db, assoc, row, Some(&drop)).await?;
+                self.add_links(db, assoc, row, &all, None).await?;
+            }
+            return Ok(());
+        }
+        let current = self
+            .related(db, m, assoc, row, None, Deleted::Exclude)
+            .await?;
+        let pk = &t.primary_key;
+        let keep: Vec<&Value> = all.iter().filter_map(|r| r.get(pk)).collect();
+        let drop: Vec<&Row> = current
+            .iter()
+            .filter(|r| r.get(pk).is_none_or(|k| !keep.contains(&k)))
+            .collect();
+        let mut values = Map::new();
+        values.insert(assoc.foreign_key.clone(), Value::Null);
+        self.update_rows(db, t, &drop, values).await?;
+        let linked: Vec<&Value> = current.iter().filter_map(|r| r.get(pk)).collect();
+        let add: Vec<&Row> = all
+            .iter()
+            .filter(|r| r.get(pk).is_none_or(|k| !linked.contains(&k)))
+            .collect();
+        self.link_many(db, assoc, row, &add).await?;
+        let fresh = self.refetch(db, &assoc.target, &all).await?;
+        let refs: Vec<&Row> = fresh.iter().collect();
+        self.assert_link(db, m, assoc, row, &refs).await
+    }
+
+    /// Rows as they are now (after a link wrote their keys).
+    async fn refetch(&self, db: Db<'_>, model: &str, rows: &[Row]) -> Result<Vec<Row>, OrmError> {
+        if !self.scope_active() || rows.is_empty() {
+            return Ok(rows.to_vec());
+        }
+        let m = self.model(model)?;
+        let refs: Vec<&Row> = rows.iter().collect();
+        self.reader()
+            .list(
+                db,
+                model,
+                &ListQuery {
+                    extra: Some(Self::pk_condition(m, &refs)),
+                    deleted: Deleted::Include,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    async fn rel_restore(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &Row,
+        v: &Value,
+        sw: &Option<Value>,
+    ) -> Result<(), OrmError> {
+        let t = self.model(&assoc.target)?;
+        for f in as_list(v) {
+            let where_ = self.verb_where(&assoc.target, Some(&f), sw)?;
+            let rows = self
+                .related(db, m, assoc, row, where_, Deleted::Include)
+                .await?;
+            let deleted: Vec<&Row> = rows
+                .iter()
+                .filter(|r| r.get("deletedAt").is_some_and(is_truthy))
+                .collect();
+            let mut values = Map::new();
+            values.insert("deletedAt".into(), Value::Null);
+            self.update_rows(db, t, &deleted, values).await?;
+        }
+        Ok(())
+    }
+
+    async fn rel_select(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        assoc: &Association,
+        row: &Row,
+        v: &Value,
+        sw: &Option<Value>,
+    ) -> Result<(), OrmError> {
+        for entry in as_list(v) {
+            let where_ = self.verb_where(&assoc.target, entry.get("where"), sw)?;
+            let input = entry
+                .get("input")
+                .and_then(|i| i.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let mut targets = self
+                .related(db, m, assoc, row, where_, Deleted::Exclude)
+                .await?;
+            for target in targets.iter_mut() {
+                Box::pin(self.relationships(db, &assoc.target, target, &input)).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The rows a link entry found, and its `through` values.
+type LinkRows = (Vec<Row>, Option<Map<String, Value>>);
+
+/// The model fields `inst` holds with values different from `row`'s.
+fn changed_fields(m: &Model, row: &Row, inst: &Value) -> Map<String, Value> {
+    inst.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| m.field(k).is_some() && !same(row.get(*k), v, m, k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn as_list(v: &Value) -> Vec<Value> {
+    match v {
+        Value::Array(a) => a.clone(),
+        Value::Null => Vec::new(),
+        other => vec![other.clone()],
+    }
+}
+
+fn is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+/// Whether an input value equals what the row holds (Sequelize's `changed`).
+fn same(current: Option<&Value>, new: &Value, m: &Model, field: &str) -> bool {
+    let Some(cur) = current else { return false };
+    if cur == new {
+        return true;
+    }
+    match (cur, new) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Number(a), Value::String(b)) | (Value::String(b), Value::Number(a)) => {
+            b.parse::<f64>().ok() == a.as_f64() && m.field(field).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn json_expr(v: &Value) -> sea_orm::sea_query::SimpleExpr {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .map(Expr::val)
+            .unwrap_or_else(|| Expr::val(n.to_string())),
+        Value::String(s) => Expr::val(s.clone()),
+        Value::Bool(b) => Expr::val(*b),
+        other => Expr::val(other.to_string()),
+    }
+}

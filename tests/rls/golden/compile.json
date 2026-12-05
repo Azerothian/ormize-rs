@@ -1,0 +1,1240 @@
+{
+  "compiled": {
+    "Doc": {
+      "member_read": {
+        "for": "select",
+        "to": "app_member",
+        "using": {
+          "or": [
+            {
+              "ownerId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            },
+            {
+              "__via": {
+                "path": [
+                  "group",
+                  "memberships"
+                ],
+                "match": {
+                  "userId": {
+                    "eq": {
+                      "__rlsSetting": true,
+                      "name": "app.user_id",
+                      "type": "integer"
+                    }
+                  },
+                  "role": {
+                    "eq": "manager"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "member_insert": {
+        "for": "insert",
+        "to": "app_member",
+        "withCheck": {
+          "ownerId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.user_id",
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "member_update": {
+        "for": "update",
+        "to": "app_member",
+        "using": {
+          "ownerId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.user_id",
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "admin_read": {
+        "for": "select",
+        "to": "app_admin",
+        "using": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      },
+      "admin_insert": {
+        "for": "insert",
+        "to": "app_admin",
+        "withCheck": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      },
+      "admin_update": {
+        "for": "update",
+        "to": "app_admin",
+        "using": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      },
+      "admin_delete": {
+        "for": "delete",
+        "to": "app_admin",
+        "using": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      }
+    },
+    "Group": {
+      "member_read": {
+        "for": "select",
+        "to": "app_member",
+        "using": {
+          "__via": {
+            "path": [
+              "memberships"
+            ],
+            "match": {
+              "userId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "member_insert": {
+        "for": "insert",
+        "to": "app_member",
+        "withCheck": {
+          "__via": {
+            "path": [
+              "memberships"
+            ],
+            "match": {
+              "userId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "member_update": {
+        "for": "update",
+        "to": "app_member",
+        "using": {
+          "__via": {
+            "path": [
+              "memberships"
+            ],
+            "match": {
+              "userId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "member_delete": {
+        "for": "delete",
+        "to": "app_member",
+        "using": {
+          "__via": {
+            "path": [
+              "memberships"
+            ],
+            "match": {
+              "userId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "admin_read": {
+        "for": "select",
+        "to": "app_admin",
+        "using": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      }
+    },
+    "Membership": {
+      "member_read": {
+        "for": "select",
+        "to": "app_member",
+        "using": {
+          "tenantId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.tenant_id",
+              "type": "uuid"
+            }
+          }
+        }
+      },
+      "member_insert": {
+        "for": "insert",
+        "to": "app_member",
+        "withCheck": {
+          "and": [
+            {
+              "tenantId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.org_id",
+                  "type": "uuid"
+                }
+              }
+            },
+            {
+              "not": {
+                "userId": {
+                  "eq": {
+                    "__rlsSetting": true,
+                    "name": "app.user_id",
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "member_update": {
+        "for": "update",
+        "to": "app_member",
+        "using": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      },
+      "member_delete": {
+        "for": "delete",
+        "to": "app_member",
+        "using": {
+          "and": [
+            {
+              "tenantId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.org_id",
+                  "type": "uuid"
+                }
+              }
+            },
+            {
+              "not": {
+                "userId": {
+                  "eq": {
+                    "__rlsSetting": true,
+                    "name": "app.user_id",
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "admin_read": {
+        "for": "select",
+        "to": "app_admin",
+        "using": {
+          "__via": {
+            "path": [
+              "user"
+            ],
+            "match": {
+              "name": {
+                "eq": "root"
+              },
+              "active": {
+                "eq": true
+              },
+              "level": {
+                "eq": 3
+              },
+              "deletedAt": {
+                "eq": null
+              }
+            }
+          }
+        }
+      },
+      "admin_insert": {
+        "for": "insert",
+        "to": "app_admin",
+        "withCheck": {
+          "__via": {
+            "path": [
+              "user"
+            ],
+            "match": {
+              "name": {
+                "eq": "root"
+              },
+              "active": {
+                "eq": true
+              },
+              "level": {
+                "eq": 3
+              },
+              "deletedAt": {
+                "eq": null
+              }
+            }
+          }
+        }
+      },
+      "admin_update": {
+        "for": "update",
+        "to": "app_admin",
+        "using": {
+          "__via": {
+            "path": [
+              "user"
+            ],
+            "match": {
+              "name": {
+                "eq": "root"
+              },
+              "active": {
+                "eq": true
+              },
+              "level": {
+                "eq": 3
+              },
+              "deletedAt": {
+                "eq": null
+              }
+            }
+          }
+        }
+      },
+      "admin_delete": {
+        "for": "delete",
+        "to": "app_admin",
+        "using": {
+          "__via": {
+            "path": [
+              "user"
+            ],
+            "match": {
+              "name": {
+                "eq": "root"
+              },
+              "active": {
+                "eq": true
+              },
+              "level": {
+                "eq": 3
+              },
+              "deletedAt": {
+                "eq": null
+              }
+            }
+          }
+        }
+      },
+      "odd_read": {
+        "for": "select",
+        "to": "app_odd",
+        "using": {
+          "not": {
+            "groupId": {
+              "in": {
+                "__rlsSetting": true,
+                "name": "app.group_ids",
+                "type": "uuid[]"
+              }
+            }
+          }
+        }
+      },
+      "odd_insert": {
+        "for": "insert",
+        "to": "app_odd",
+        "withCheck": {
+          "or": [
+            {
+              "userId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            },
+            {
+              "__sqlFragment": true,
+              "text": "TRUE"
+            }
+          ]
+        }
+      },
+      "odd_update": {
+        "for": "update",
+        "to": "app_odd",
+        "using": {
+          "or": [
+            {
+              "userId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            },
+            {
+              "__sqlFragment": true,
+              "text": "TRUE"
+            }
+          ]
+        }
+      },
+      "odd_delete": {
+        "for": "delete",
+        "to": "app_odd",
+        "using": {
+          "or": [
+            {
+              "userId": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            },
+            {
+              "__sqlFragment": true,
+              "text": "TRUE"
+            }
+          ]
+        }
+      }
+    },
+    "Tag": {
+      "member_read": {
+        "for": "select",
+        "to": "app_member",
+        "using": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      },
+      "member_insert": {
+        "for": "insert",
+        "to": "app_member",
+        "withCheck": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      },
+      "member_update": {
+        "for": "update",
+        "to": "app_member",
+        "using": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      },
+      "member_delete": {
+        "for": "delete",
+        "to": "app_member",
+        "using": {
+          "__sqlFragment": true,
+          "text": "TRUE"
+        }
+      },
+      "odd_read": {
+        "for": "select",
+        "to": "app_odd",
+        "using": {
+          "ownerId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.user_id",
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "odd_insert": {
+        "for": "insert",
+        "to": "app_odd",
+        "withCheck": {
+          "ownerId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.user_id",
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "odd_update": {
+        "for": "update",
+        "to": "app_odd",
+        "using": {
+          "ownerId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.user_id",
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "odd_delete": {
+        "for": "delete",
+        "to": "app_odd",
+        "using": {
+          "ownerId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.user_id",
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    "Secret": {
+      "odd_insert": {
+        "for": "insert",
+        "to": "app_odd",
+        "withCheck": {
+          "tenantId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.tenant_id",
+              "type": "uuid"
+            }
+          }
+        }
+      },
+      "odd_delete": {
+        "for": "delete",
+        "to": "app_odd",
+        "using": {
+          "tenantId": {
+            "eq": {
+              "__rlsSetting": true,
+              "name": "app.tenant_id",
+              "type": "uuid"
+            }
+          }
+        }
+      }
+    },
+    "Note": {
+      "member_read": {
+        "for": "select",
+        "to": "app_member",
+        "using": {
+          "groupId": {
+            "in": {
+              "__rlsSetting": true,
+              "name": "app.group_ids",
+              "type": "uuid[]"
+            }
+          }
+        }
+      },
+      "member_insert": {
+        "for": "insert",
+        "to": "app_member",
+        "withCheck": {
+          "groupId": {
+            "in": {
+              "__rlsSetting": true,
+              "name": "app.group_ids",
+              "type": "uuid[]"
+            }
+          }
+        }
+      },
+      "member_update": {
+        "for": "update",
+        "to": "app_member",
+        "using": {
+          "groupId": {
+            "in": {
+              "__rlsSetting": true,
+              "name": "app.group_ids",
+              "type": "uuid[]"
+            }
+          }
+        }
+      },
+      "member_delete": {
+        "for": "delete",
+        "to": "app_member",
+        "using": {
+          "groupId": {
+            "in": {
+              "__rlsSetting": true,
+              "name": "app.group_ids",
+              "type": "uuid[]"
+            }
+          }
+        }
+      },
+      "admin_read": {
+        "for": "select",
+        "to": "app_admin",
+        "using": {
+          "teamId": {
+            "in": {
+              "__rlsSetting": true,
+              "name": "app.team_ids",
+              "type": "integer[]"
+            }
+          }
+        }
+      },
+      "admin_insert": {
+        "for": "insert",
+        "to": "app_admin",
+        "withCheck": {
+          "teamId": {
+            "in": {
+              "__rlsSetting": true,
+              "name": "app.team_ids",
+              "type": "integer[]"
+            }
+          }
+        }
+      },
+      "admin_update": {
+        "for": "update",
+        "to": "app_admin",
+        "using": {
+          "teamId": {
+            "in": {
+              "__rlsSetting": true,
+              "name": "app.team_ids",
+              "type": "integer[]"
+            }
+          }
+        }
+      },
+      "admin_delete": {
+        "for": "delete",
+        "to": "app_admin",
+        "using": {
+          "teamId": {
+            "in": {
+              "__rlsSetting": true,
+              "name": "app.team_ids",
+              "type": "integer[]"
+            }
+          }
+        }
+      },
+      "odd_insert": {
+        "for": "insert",
+        "to": "app_odd",
+        "withCheck": {
+          "__via": {
+            "path": [
+              "group",
+              "memberships",
+              "user"
+            ],
+            "match": {
+              "id": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "odd_update": {
+        "for": "update",
+        "to": "app_odd",
+        "using": {
+          "__via": {
+            "path": [
+              "group",
+              "memberships",
+              "user"
+            ],
+            "match": {
+              "id": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "odd_delete": {
+        "for": "delete",
+        "to": "app_odd",
+        "using": {
+          "__via": {
+            "path": [
+              "group",
+              "memberships",
+              "user"
+            ],
+            "match": {
+              "id": {
+                "eq": {
+                  "__rlsSetting": true,
+                  "name": "app.user_id",
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "policies": {
+    "Group": [
+      {
+        "table": "\"app\".\"Groups\"",
+        "name": "Groups_member_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_member\"",
+        "using": "COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)",
+        "hash": "10c7d3f574068d24cbc487fa89f465f4c892e01bbc7cd8e5bd870958f68d2ce4",
+        "sql": "CREATE POLICY \"Groups_member_read\" ON \"app\".\"Groups\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE))"
+      },
+      {
+        "table": "\"app\".\"Groups\"",
+        "name": "Groups_member_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_member\"",
+        "withCheck": "COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)",
+        "hash": "b2fefdab3fbc54f1dbd2a8e9d7de4e2d9d2c6db30c8db40c66d1d2d6157a59cb",
+        "sql": "CREATE POLICY \"Groups_member_insert\" ON \"app\".\"Groups\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE))"
+      },
+      {
+        "table": "\"app\".\"Groups\"",
+        "name": "Groups_member_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_member\"",
+        "using": "COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)",
+        "withCheck": "COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)",
+        "hash": "cf353908b93245f59c8506fddbe64fc172ff96af43b0c56c6484573e16cd2c08",
+        "sql": "CREATE POLICY \"Groups_member_update\" ON \"app\".\"Groups\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)) WITH CHECK (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE))"
+      },
+      {
+        "table": "\"app\".\"Groups\"",
+        "name": "Groups_member_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_member\"",
+        "using": "COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)",
+        "hash": "e81c661052e36f70455a11d86ce55b1a3b41f14d8fb32a262789176baf9ab462",
+        "sql": "CREATE POLICY \"Groups_member_delete\" ON \"app\".\"Groups\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE))"
+      },
+      {
+        "table": "\"app\".\"Groups\"",
+        "name": "Groups_admin_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_admin\"",
+        "using": "TRUE",
+        "hash": "b2e380ee42638da23233710eb61bc6ec931fbfb2cf0909c410dfdff708332e9d",
+        "sql": "CREATE POLICY \"Groups_admin_read\" ON \"app\".\"Groups\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (TRUE)"
+      }
+    ],
+    "Membership": [
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_ownRows",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_member\"",
+        "using": "\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "hash": "2432422b17646f8cb5cae431f5dc7d72e8c4ea0fb6df0b68a3f9d7366f8d9950",
+        "sql": "CREATE POLICY \"Memberships_ownRows\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_member_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_member\"",
+        "using": "\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid)",
+        "hash": "ea80319e88ab5c3e09b3b9a8b1c91a92d335afe148447043495d460e062a16c7",
+        "sql": "CREATE POLICY \"Memberships_member_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_member_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_member\"",
+        "withCheck": "(\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)))",
+        "hash": "f0681bc026458c3c4c2c4e96297d7d0c7ec1b4c4081d085a7dd89b5b33050ac9",
+        "sql": "CREATE POLICY \"Memberships_member_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK ((\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_member_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_member\"",
+        "using": "TRUE",
+        "withCheck": "TRUE",
+        "hash": "e1c194198303488218a4b147df5039b1914e45094c5a44e68670079e673a58ae",
+        "sql": "CREATE POLICY \"Memberships_member_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (TRUE) WITH CHECK (TRUE)"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_member_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_member\"",
+        "using": "(\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)))",
+        "hash": "c5fcdb52f942b727622d78546573dff7d193c6c79938702000036595b27ee9e5",
+        "sql": "CREATE POLICY \"Memberships_member_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING ((\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_admin_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_admin\"",
+        "using": "EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)",
+        "hash": "790e93970ea0ef4a3f9abb97912e49fee43736ada09cf549ea5fe5056d7cc80e",
+        "sql": "CREATE POLICY \"Memberships_admin_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_admin_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_admin\"",
+        "withCheck": "EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)",
+        "hash": "e5f0bd10608bf27e57b3954e765816d07c9e9da5cf1e840aa6bc5e5b9fbf55d0",
+        "sql": "CREATE POLICY \"Memberships_admin_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_admin_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_admin\"",
+        "using": "EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)",
+        "withCheck": "EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)",
+        "hash": "b6cfd63fc5afd0a62941869e3bf7ecf2a831a1bff4e0b8532591e80ec98b7406",
+        "sql": "CREATE POLICY \"Memberships_admin_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)) WITH CHECK (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_admin_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_admin\"",
+        "using": "EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)",
+        "hash": "410858351f59156fe41a250a6422110ec0be9143e86dca65466c38eb23b92dcd",
+        "sql": "CREATE POLICY \"Memberships_admin_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_odd_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_odd\"",
+        "using": "NOT (\"Memberships\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])))",
+        "hash": "d50ffac49a1a760a3cf7965e8df431869752837278dd8200254b57debc75b003",
+        "sql": "CREATE POLICY \"Memberships_odd_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_odd\" USING (NOT (\"Memberships\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_odd_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_odd\"",
+        "withCheck": "(\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE)",
+        "hash": "fa84db101d691244ef98c7276d7ae899cdc7c51c95d304c16e6a0c847d65a48f",
+        "sql": "CREATE POLICY \"Memberships_odd_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_odd_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_odd\"",
+        "using": "(\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE)",
+        "withCheck": "(\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE)",
+        "hash": "bb4ed38a9f3ee834b1d457f99043a62b73494f1f63af1ac41ba6bf48fbded159",
+        "sql": "CREATE POLICY \"Memberships_odd_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE)) WITH CHECK ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE))"
+      },
+      {
+        "table": "\"app\".\"Memberships\"",
+        "name": "Memberships_odd_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_odd\"",
+        "using": "(\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE)",
+        "hash": "0f12e30e903868322547295f7ac7772a104857f7ad02fe05427c7f060fbbc7f7",
+        "sql": "CREATE POLICY \"Memberships_odd_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE))"
+      }
+    ],
+    "Doc": [
+      {
+        "table": "\"app\".\"Docs\"",
+        "name": "Docs_member_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_member\"",
+        "using": "(\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR COALESCE(\"Docs\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_59ee2298c208f76e\"()), FALSE))",
+        "hash": "d61a9b4a33247b729b2d73b2c5e45d94503328e58f634a85e21597591f572621",
+        "sql": "CREATE POLICY \"Docs_member_read\" ON \"app\".\"Docs\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING ((\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR COALESCE(\"Docs\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_59ee2298c208f76e\"()), FALSE)))"
+      },
+      {
+        "table": "\"app\".\"Docs\"",
+        "name": "Docs_member_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_member\"",
+        "withCheck": "\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "hash": "f292ea05da269352de01dff5b29dc3ec1730ce1ddce2df21cb30ac66ec2f1af7",
+        "sql": "CREATE POLICY \"Docs_member_insert\" ON \"app\".\"Docs\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))"
+      },
+      {
+        "table": "\"app\".\"Docs\"",
+        "name": "Docs_member_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_member\"",
+        "using": "\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "withCheck": "\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "hash": "3ee5169fd26a4d8c971946df562b5c6123668010b463440fd68e9fb172ff4ddf",
+        "sql": "CREATE POLICY \"Docs_member_update\" ON \"app\".\"Docs\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)) WITH CHECK (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))"
+      },
+      {
+        "table": "\"app\".\"Docs\"",
+        "name": "Docs_admin_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_admin\"",
+        "using": "TRUE",
+        "hash": "de92ef777c28c7aeb311149c6250a9c67ec7b503583b7abb92d0955775d049e6",
+        "sql": "CREATE POLICY \"Docs_admin_read\" ON \"app\".\"Docs\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (TRUE)"
+      },
+      {
+        "table": "\"app\".\"Docs\"",
+        "name": "Docs_admin_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_admin\"",
+        "withCheck": "TRUE",
+        "hash": "fef03650e74fa92a82706916e5a0af494293da6c85374f896096281875b25de3",
+        "sql": "CREATE POLICY \"Docs_admin_insert\" ON \"app\".\"Docs\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (TRUE)"
+      },
+      {
+        "table": "\"app\".\"Docs\"",
+        "name": "Docs_admin_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_admin\"",
+        "using": "TRUE",
+        "withCheck": "TRUE",
+        "hash": "08e0a1b076ac072b87043fea365cc7d67ff2ea00e371d6ddeea543182e7fe159",
+        "sql": "CREATE POLICY \"Docs_admin_update\" ON \"app\".\"Docs\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (TRUE) WITH CHECK (TRUE)"
+      },
+      {
+        "table": "\"app\".\"Docs\"",
+        "name": "Docs_admin_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_admin\"",
+        "using": "TRUE",
+        "hash": "e16cac14500aa972b1c440859ef11cd24efeb3acb492ed6180ea51801d25b7f3",
+        "sql": "CREATE POLICY \"Docs_admin_delete\" ON \"app\".\"Docs\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (TRUE)"
+      }
+    ],
+    "Tag": [
+      {
+        "table": "\"app\".\"Tags\"",
+        "name": "Tags_member_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_member\"",
+        "using": "TRUE",
+        "hash": "b9c973f2cb7288bc6c1407d61b658451c5cdc4873d418a5f68e08d47aa9df80f",
+        "sql": "CREATE POLICY \"Tags_member_read\" ON \"app\".\"Tags\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (TRUE)"
+      },
+      {
+        "table": "\"app\".\"Tags\"",
+        "name": "Tags_member_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_member\"",
+        "withCheck": "TRUE",
+        "hash": "c714a3fade29da95c534b55eae7ec12892daffc3d79231cafffc60729c9edde9",
+        "sql": "CREATE POLICY \"Tags_member_insert\" ON \"app\".\"Tags\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (TRUE)"
+      },
+      {
+        "table": "\"app\".\"Tags\"",
+        "name": "Tags_member_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_member\"",
+        "using": "TRUE",
+        "withCheck": "TRUE",
+        "hash": "ee811da7647a21b94c20ca841a8a13441d5aff5305747b043111696bcbefb297",
+        "sql": "CREATE POLICY \"Tags_member_update\" ON \"app\".\"Tags\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (TRUE) WITH CHECK (TRUE)"
+      },
+      {
+        "table": "\"app\".\"Tags\"",
+        "name": "Tags_member_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_member\"",
+        "using": "TRUE",
+        "hash": "c447cadf6811cf01736eff3f6b9553f795dc493d930e6454d65183c94e2111b1",
+        "sql": "CREATE POLICY \"Tags_member_delete\" ON \"app\".\"Tags\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (TRUE)"
+      },
+      {
+        "table": "\"app\".\"Tags\"",
+        "name": "Tags_odd_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_odd\"",
+        "using": "\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "hash": "e3fd60dcde1d72fd5b5d58e97c0937ed6a756cdea2a10a9848f977f94ad85ac5",
+        "sql": "CREATE POLICY \"Tags_odd_read\" ON \"app\".\"Tags\" AS PERMISSIVE FOR SELECT TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))"
+      },
+      {
+        "table": "\"app\".\"Tags\"",
+        "name": "Tags_odd_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_odd\"",
+        "withCheck": "\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "hash": "1247f164817d834b9cb00a824504126d3828dfa1297d2b17e904cf20a6c7f9ef",
+        "sql": "CREATE POLICY \"Tags_odd_insert\" ON \"app\".\"Tags\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))"
+      },
+      {
+        "table": "\"app\".\"Tags\"",
+        "name": "Tags_odd_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_odd\"",
+        "using": "\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "withCheck": "\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "hash": "4e2fb3719e7ed7d1053212ef2817ab6535fb362c553e8cafb1ef098633f30cb6",
+        "sql": "CREATE POLICY \"Tags_odd_update\" ON \"app\".\"Tags\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)) WITH CHECK (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))"
+      },
+      {
+        "table": "\"app\".\"Tags\"",
+        "name": "Tags_odd_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_odd\"",
+        "using": "\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "hash": "19b37fe98aebd9dfea94ed562c52953aab7779b67832eb4693165129e9f098dc",
+        "sql": "CREATE POLICY \"Tags_odd_delete\" ON \"app\".\"Tags\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))"
+      }
+    ],
+    "Secret": [
+      {
+        "table": "\"app\".\"Secrets\"",
+        "name": "Secrets_odd_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_odd\"",
+        "withCheck": "\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid)",
+        "hash": "6916ef721c24948d24d4a68f840789f772133219ab9f8e50be2bcf1770f35d64",
+        "sql": "CREATE POLICY \"Secrets_odd_insert\" ON \"app\".\"Secrets\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid))"
+      },
+      {
+        "table": "\"app\".\"Secrets\"",
+        "name": "Secrets_odd_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_odd\"",
+        "using": "\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid)",
+        "hash": "27ddf59364ec60e8afd452b822749aa850d48c34c9577d12205288f44d3de5a0",
+        "sql": "CREATE POLICY \"Secrets_odd_delete\" ON \"app\".\"Secrets\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid))"
+      }
+    ],
+    "Note": [
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_member_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_member\"",
+        "using": "\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))",
+        "hash": "2d886b8723452fe7296cb6f852a546c9d901b44cfdd597ad780bcad5cbfb1e17",
+        "sql": "CREATE POLICY \"Notes_member_read\" ON \"app\".\"Notes\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_member_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_member\"",
+        "withCheck": "\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))",
+        "hash": "cbc31555d6531a14cf571e9aef3574e4329702336f2d56855fc550486f1cbd5f",
+        "sql": "CREATE POLICY \"Notes_member_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_member_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_member\"",
+        "using": "\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))",
+        "withCheck": "\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))",
+        "hash": "25c23bb03646e13e183e01bf16d32c8c4392dbb32d44f23e526b316a197cccdb",
+        "sql": "CREATE POLICY \"Notes_member_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))) WITH CHECK (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_member_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_member\"",
+        "using": "\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))",
+        "hash": "a2673498c1cf8175b6f94ab5f5da6eadb4c7f9b425537cead4678718ff373ad3",
+        "sql": "CREATE POLICY \"Notes_member_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_admin_read",
+        "as": "PERMISSIVE",
+        "for": "SELECT",
+        "to": "\"app_admin\"",
+        "using": "\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))",
+        "hash": "2dfb5584a3404e9c29ea019f022e37267f394aba4ef0a7e9006c4956c1e5a650",
+        "sql": "CREATE POLICY \"Notes_admin_read\" ON \"app\".\"Notes\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_admin_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_admin\"",
+        "withCheck": "\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))",
+        "hash": "e0e71cb098c0c282703585578d6b87b498191f407923d7f3ec783842c9ce235b",
+        "sql": "CREATE POLICY \"Notes_admin_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_admin_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_admin\"",
+        "using": "\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))",
+        "withCheck": "\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))",
+        "hash": "8388c8e059804c0b836273608db888d804806a33319e0292b8bafca972e178f1",
+        "sql": "CREATE POLICY \"Notes_admin_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))) WITH CHECK (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_admin_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_admin\"",
+        "using": "\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))",
+        "hash": "7abefd7ea93b05beb5dfb3f1dad20cc34d32688f1b66f215d7fa7125e8899a2e",
+        "sql": "CREATE POLICY \"Notes_admin_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_odd_insert",
+        "as": "PERMISSIVE",
+        "for": "INSERT",
+        "to": "\"app_odd\"",
+        "withCheck": "COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE)",
+        "hash": "eee26c5612663c87a8d9821ea08de45b84ec1d7b5b95cfa744402bc7c65d4a32",
+        "sql": "CREATE POLICY \"Notes_odd_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_odd_update",
+        "as": "PERMISSIVE",
+        "for": "UPDATE",
+        "to": "\"app_odd\"",
+        "using": "COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE)",
+        "withCheck": "COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE)",
+        "hash": "049d16cc310a09b6a90f9581f07c3788e47a70db06a5b78da5cd630826b4b095",
+        "sql": "CREATE POLICY \"Notes_odd_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE)) WITH CHECK (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE))"
+      },
+      {
+        "table": "\"app\".\"Notes\"",
+        "name": "Notes_odd_delete",
+        "as": "PERMISSIVE",
+        "for": "DELETE",
+        "to": "\"app_odd\"",
+        "using": "COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE)",
+        "hash": "c640ef99e58198e2f9541061e8c76120c9aa8622558f0f6dfc9edc99ac2397f5",
+        "sql": "CREATE POLICY \"Notes_odd_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE))"
+      }
+    ],
+    "__hopFunctions": [
+      {
+        "name": "gqlize_rls_6b7314e6f456aca1",
+        "qualified": "\"app\".\"gqlize_rls_6b7314e6f456aca1\"",
+        "body": "SELECT \"_rls0\".\"groupId\" FROM \"app\".\"Memberships\" AS \"_rls0\" WHERE \"_rls0\".\"groupId\" IS NOT NULL AND \"_rls0\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)",
+        "returnType": "INTEGER"
+      },
+      {
+        "name": "gqlize_rls_59ee2298c208f76e",
+        "qualified": "\"app\".\"gqlize_rls_59ee2298c208f76e\"",
+        "body": "SELECT \"_rls0\".\"id\" FROM \"app\".\"Groups\" AS \"_rls0\" WHERE \"_rls0\".\"id\" IS NOT NULL AND EXISTS (SELECT 1 FROM \"app\".\"Memberships\" AS \"_rls1\" WHERE \"_rls1\".\"groupId\" = \"_rls0\".\"id\" AND \"_rls1\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) AND \"_rls1\".\"role\" = 'manager')",
+        "returnType": "INTEGER"
+      },
+      {
+        "name": "gqlize_rls_959bfe53fb4ed87b",
+        "qualified": "\"app\".\"gqlize_rls_959bfe53fb4ed87b\"",
+        "body": "SELECT \"_rls0\".\"id\" FROM \"app\".\"Groups\" AS \"_rls0\" WHERE \"_rls0\".\"id\" IS NOT NULL AND EXISTS (SELECT 1 FROM \"app\".\"Memberships\" AS \"_rls1\" WHERE \"_rls1\".\"groupId\" = \"_rls0\".\"id\" AND EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls2\" WHERE \"_rls2\".\"id\" = \"_rls1\".\"userId\" AND \"_rls2\".\"id\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)))",
+        "returnType": "INTEGER"
+      }
+    ]
+  },
+  "sql": "-- Generated by gqlize rls:sql\n-- Idempotent: safe to run multiple times.\n\nBEGIN;\nSELECT pg_advisory_xact_lock(-7291834650);\n\nDO $$ BEGIN\n  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_member') THEN\n    CREATE ROLE \"app_member\" NOLOGIN;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_admin') THEN\n    CREATE ROLE \"app_admin\" NOLOGIN;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_odd') THEN\n    CREATE ROLE \"app_odd\" NOLOGIN;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT COALESCE((SELECT rolsuper OR rolbypassrls AS ok FROM pg_roles WHERE rolname = 'app_system'), FALSE) THEN\n    RAISE EXCEPTION 'RLS policies here follow relationships into tables that have RLS themselves, which gqlize runs through SECURITY DEFINER functions (a policy reading its own table, or a table whose policy reads back, is otherwise infinite recursion in Postgres). Their owner, role ''app_system'' (rls.bypassRole), must be a superuser or have BYPASSRLS. Set the adapter''s rls.bypassRole to such a role.';\n  END IF;\nEND $$;\n\nDO $gqlize_do$ DECLARE\n  _g RECORD;\nBEGIN\n  IF to_regprocedure('\"app\".\"gqlize_rls_6b7314e6f456aca1\"()') IS NULL THEN\n    CREATE FUNCTION \"app\".\"gqlize_rls_6b7314e6f456aca1\"() RETURNS SETOF INTEGER LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, \"app\", pg_temp AS $gqlize_rls$ SELECT \"_rls0\".\"groupId\" FROM \"app\".\"Memberships\" AS \"_rls0\" WHERE \"_rls0\".\"groupId\" IS NOT NULL AND \"_rls0\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) $gqlize_rls$;\n  END IF;\n  FOR _g IN SELECT DISTINCT a.grantee::regrole::text AS grantee FROM pg_proc p, aclexplode(p.proacl) a\n    WHERE p.oid = to_regprocedure('\"app\".\"gqlize_rls_6b7314e6f456aca1\"()') AND a.grantee <> 0 AND a.grantee <> p.proowner LOOP\n    EXECUTE format('REVOKE ALL ON FUNCTION \"app\".\"gqlize_rls_6b7314e6f456aca1\"() FROM %s', _g.grantee);\n  END LOOP;\n  ALTER FUNCTION \"app\".\"gqlize_rls_6b7314e6f456aca1\"() OWNER TO \"app_system\";\n  REVOKE ALL ON FUNCTION \"app\".\"gqlize_rls_6b7314e6f456aca1\"() FROM PUBLIC;\n  GRANT EXECUTE ON FUNCTION \"app\".\"gqlize_rls_6b7314e6f456aca1\"() TO \"app_member\";\n  COMMENT ON FUNCTION \"app\".\"gqlize_rls_6b7314e6f456aca1\"() IS 'gqlize:hop:0a2dbc6bbe05c60d';\nEND $gqlize_do$;\n\nDO $gqlize_do$ DECLARE\n  _g RECORD;\nBEGIN\n  IF to_regprocedure('\"app\".\"gqlize_rls_59ee2298c208f76e\"()') IS NULL THEN\n    CREATE FUNCTION \"app\".\"gqlize_rls_59ee2298c208f76e\"() RETURNS SETOF INTEGER LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, \"app\", pg_temp AS $gqlize_rls$ SELECT \"_rls0\".\"id\" FROM \"app\".\"Groups\" AS \"_rls0\" WHERE \"_rls0\".\"id\" IS NOT NULL AND EXISTS (SELECT 1 FROM \"app\".\"Memberships\" AS \"_rls1\" WHERE \"_rls1\".\"groupId\" = \"_rls0\".\"id\" AND \"_rls1\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) AND \"_rls1\".\"role\" = 'manager') $gqlize_rls$;\n  END IF;\n  FOR _g IN SELECT DISTINCT a.grantee::regrole::text AS grantee FROM pg_proc p, aclexplode(p.proacl) a\n    WHERE p.oid = to_regprocedure('\"app\".\"gqlize_rls_59ee2298c208f76e\"()') AND a.grantee <> 0 AND a.grantee <> p.proowner LOOP\n    EXECUTE format('REVOKE ALL ON FUNCTION \"app\".\"gqlize_rls_59ee2298c208f76e\"() FROM %s', _g.grantee);\n  END LOOP;\n  ALTER FUNCTION \"app\".\"gqlize_rls_59ee2298c208f76e\"() OWNER TO \"app_system\";\n  REVOKE ALL ON FUNCTION \"app\".\"gqlize_rls_59ee2298c208f76e\"() FROM PUBLIC;\n  GRANT EXECUTE ON FUNCTION \"app\".\"gqlize_rls_59ee2298c208f76e\"() TO \"app_member\";\n  COMMENT ON FUNCTION \"app\".\"gqlize_rls_59ee2298c208f76e\"() IS 'gqlize:hop:0a2dbc6bbe05c60d';\nEND $gqlize_do$;\n\nDO $gqlize_do$ DECLARE\n  _g RECORD;\nBEGIN\n  IF to_regprocedure('\"app\".\"gqlize_rls_959bfe53fb4ed87b\"()') IS NULL THEN\n    CREATE FUNCTION \"app\".\"gqlize_rls_959bfe53fb4ed87b\"() RETURNS SETOF INTEGER LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, \"app\", pg_temp AS $gqlize_rls$ SELECT \"_rls0\".\"id\" FROM \"app\".\"Groups\" AS \"_rls0\" WHERE \"_rls0\".\"id\" IS NOT NULL AND EXISTS (SELECT 1 FROM \"app\".\"Memberships\" AS \"_rls1\" WHERE \"_rls1\".\"groupId\" = \"_rls0\".\"id\" AND EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls2\" WHERE \"_rls2\".\"id\" = \"_rls1\".\"userId\" AND \"_rls2\".\"id\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))) $gqlize_rls$;\n  END IF;\n  FOR _g IN SELECT DISTINCT a.grantee::regrole::text AS grantee FROM pg_proc p, aclexplode(p.proacl) a\n    WHERE p.oid = to_regprocedure('\"app\".\"gqlize_rls_959bfe53fb4ed87b\"()') AND a.grantee <> 0 AND a.grantee <> p.proowner LOOP\n    EXECUTE format('REVOKE ALL ON FUNCTION \"app\".\"gqlize_rls_959bfe53fb4ed87b\"() FROM %s', _g.grantee);\n  END LOOP;\n  ALTER FUNCTION \"app\".\"gqlize_rls_959bfe53fb4ed87b\"() OWNER TO \"app_system\";\n  REVOKE ALL ON FUNCTION \"app\".\"gqlize_rls_959bfe53fb4ed87b\"() FROM PUBLIC;\n  GRANT EXECUTE ON FUNCTION \"app\".\"gqlize_rls_959bfe53fb4ed87b\"() TO \"app_odd\";\n  COMMENT ON FUNCTION \"app\".\"gqlize_rls_959bfe53fb4ed87b\"() IS 'gqlize:hop:e39b20aa6613e810';\nEND $gqlize_do$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '\"Groups\"'::regclass) THEN\n    ALTER TABLE \"Groups\" ENABLE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relforcerowsecurity FROM pg_class WHERE oid = '\"Groups\"'::regclass) THEN\n    ALTER TABLE \"Groups\" FORCE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Groups\"'::regclass AND polname = 'Groups__gqlize_rls_marker' AND polpermissive) THEN\n    DROP POLICY \"Groups__gqlize_rls_marker\" ON \"Groups\";\n  END IF;\n  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Groups\"'::regclass AND polname = 'Groups__gqlize_rls_marker') THEN\n    CREATE POLICY \"Groups__gqlize_rls_marker\" ON \"Groups\" AS RESTRICTIVE FOR ALL TO PUBLIC USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Groups__gqlize_rls_marker\" ON \"Groups\" IS 'gqlize:rls';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Groups\"'::regclass AND p.polname = 'Groups_member_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Groups_member_read\" ON \"app\".\"Groups\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_read\" ON \"Groups\" IS 'gqlize:managed:10c7d3f574068d24cbc487fa89f465f4c892e01bbc7cd8e5bd870958f68d2ce4';\n  ELSIF _existing.description = 'gqlize:managed:10c7d3f574068d24cbc487fa89f465f4c892e01bbc7cd8e5bd870958f68d2ce4' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Groups_member_read', 'Groups';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Groups_member_read\" ON \"Groups\";\n    CREATE POLICY \"Groups_member_read\" ON \"app\".\"Groups\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_read\" ON \"Groups\" IS 'gqlize:managed:10c7d3f574068d24cbc487fa89f465f4c892e01bbc7cd8e5bd870958f68d2ce4';\n  ELSE\n    ALTER POLICY \"Groups_member_read\" ON \"Groups\" TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_read\" ON \"Groups\" IS 'gqlize:managed:10c7d3f574068d24cbc487fa89f465f4c892e01bbc7cd8e5bd870958f68d2ce4';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Groups\"'::regclass AND p.polname = 'Groups_member_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Groups_member_insert\" ON \"app\".\"Groups\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_insert\" ON \"Groups\" IS 'gqlize:managed:b2fefdab3fbc54f1dbd2a8e9d7de4e2d9d2c6db30c8db40c66d1d2d6157a59cb';\n  ELSIF _existing.description = 'gqlize:managed:b2fefdab3fbc54f1dbd2a8e9d7de4e2d9d2c6db30c8db40c66d1d2d6157a59cb' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Groups_member_insert', 'Groups';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Groups_member_insert\" ON \"Groups\";\n    CREATE POLICY \"Groups_member_insert\" ON \"app\".\"Groups\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_insert\" ON \"Groups\" IS 'gqlize:managed:b2fefdab3fbc54f1dbd2a8e9d7de4e2d9d2c6db30c8db40c66d1d2d6157a59cb';\n  ELSE\n    ALTER POLICY \"Groups_member_insert\" ON \"Groups\" TO \"app_member\" WITH CHECK (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_insert\" ON \"Groups\" IS 'gqlize:managed:b2fefdab3fbc54f1dbd2a8e9d7de4e2d9d2c6db30c8db40c66d1d2d6157a59cb';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Groups\"'::regclass AND p.polname = 'Groups_member_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Groups_member_update\" ON \"app\".\"Groups\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)) WITH CHECK (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_update\" ON \"Groups\" IS 'gqlize:managed:cf353908b93245f59c8506fddbe64fc172ff96af43b0c56c6484573e16cd2c08';\n  ELSIF _existing.description = 'gqlize:managed:cf353908b93245f59c8506fddbe64fc172ff96af43b0c56c6484573e16cd2c08' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Groups_member_update', 'Groups';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Groups_member_update\" ON \"Groups\";\n    CREATE POLICY \"Groups_member_update\" ON \"app\".\"Groups\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)) WITH CHECK (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_update\" ON \"Groups\" IS 'gqlize:managed:cf353908b93245f59c8506fddbe64fc172ff96af43b0c56c6484573e16cd2c08';\n  ELSE\n    ALTER POLICY \"Groups_member_update\" ON \"Groups\" TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE)) WITH CHECK (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_update\" ON \"Groups\" IS 'gqlize:managed:cf353908b93245f59c8506fddbe64fc172ff96af43b0c56c6484573e16cd2c08';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Groups\"'::regclass AND p.polname = 'Groups_member_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Groups_member_delete\" ON \"app\".\"Groups\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_delete\" ON \"Groups\" IS 'gqlize:managed:e81c661052e36f70455a11d86ce55b1a3b41f14d8fb32a262789176baf9ab462';\n  ELSIF _existing.description = 'gqlize:managed:e81c661052e36f70455a11d86ce55b1a3b41f14d8fb32a262789176baf9ab462' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Groups_member_delete', 'Groups';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Groups_member_delete\" ON \"Groups\";\n    CREATE POLICY \"Groups_member_delete\" ON \"app\".\"Groups\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_delete\" ON \"Groups\" IS 'gqlize:managed:e81c661052e36f70455a11d86ce55b1a3b41f14d8fb32a262789176baf9ab462';\n  ELSE\n    ALTER POLICY \"Groups_member_delete\" ON \"Groups\" TO \"app_member\" USING (COALESCE(\"Groups\".\"id\" IN (SELECT * FROM \"app\".\"gqlize_rls_6b7314e6f456aca1\"()), FALSE));\n    COMMENT ON POLICY \"Groups_member_delete\" ON \"Groups\" IS 'gqlize:managed:e81c661052e36f70455a11d86ce55b1a3b41f14d8fb32a262789176baf9ab462';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Groups\"'::regclass AND p.polname = 'Groups_admin_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Groups_admin_read\" ON \"app\".\"Groups\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Groups_admin_read\" ON \"Groups\" IS 'gqlize:managed:b2e380ee42638da23233710eb61bc6ec931fbfb2cf0909c410dfdff708332e9d';\n  ELSIF _existing.description = 'gqlize:managed:b2e380ee42638da23233710eb61bc6ec931fbfb2cf0909c410dfdff708332e9d' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Groups_admin_read', 'Groups';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Groups_admin_read\" ON \"Groups\";\n    CREATE POLICY \"Groups_admin_read\" ON \"app\".\"Groups\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Groups_admin_read\" ON \"Groups\" IS 'gqlize:managed:b2e380ee42638da23233710eb61bc6ec931fbfb2cf0909c410dfdff708332e9d';\n  ELSE\n    ALTER POLICY \"Groups_admin_read\" ON \"Groups\" TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Groups_admin_read\" ON \"Groups\" IS 'gqlize:managed:b2e380ee42638da23233710eb61bc6ec931fbfb2cf0909c410dfdff708332e9d';\n  END IF;\nEND $$;\n\n-- Remove stale managed policies on Groups\nDO $$ DECLARE\n  _pol RECORD;\nBEGIN\n  FOR _pol IN\n    SELECT p.polname, d.description FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Groups\"'::regclass\n  LOOP\n    IF _pol.description LIKE 'gqlize:managed:%'\n       AND _pol.polname NOT IN ('Groups_member_read', 'Groups_member_insert', 'Groups_member_update', 'Groups_member_delete', 'Groups_admin_read', 'Groups__gqlize_rls_marker') THEN\n      EXECUTE format('DROP POLICY %I ON \"Groups\"', _pol.polname);\n    END IF;\n  END LOOP;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '\"Memberships\"'::regclass) THEN\n    ALTER TABLE \"Memberships\" ENABLE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relforcerowsecurity FROM pg_class WHERE oid = '\"Memberships\"'::regclass) THEN\n    ALTER TABLE \"Memberships\" FORCE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Memberships\"'::regclass AND polname = 'Memberships__gqlize_rls_marker' AND polpermissive) THEN\n    DROP POLICY \"Memberships__gqlize_rls_marker\" ON \"Memberships\";\n  END IF;\n  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Memberships\"'::regclass AND polname = 'Memberships__gqlize_rls_marker') THEN\n    CREATE POLICY \"Memberships__gqlize_rls_marker\" ON \"Memberships\" AS RESTRICTIVE FOR ALL TO PUBLIC USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Memberships__gqlize_rls_marker\" ON \"Memberships\" IS 'gqlize:rls';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_ownRows';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_ownRows\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Memberships_ownRows\" ON \"Memberships\" IS 'gqlize:managed:2432422b17646f8cb5cae431f5dc7d72e8c4ea0fb6df0b68a3f9d7366f8d9950';\n  ELSIF _existing.description = 'gqlize:managed:2432422b17646f8cb5cae431f5dc7d72e8c4ea0fb6df0b68a3f9d7366f8d9950' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_ownRows', 'Memberships';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_ownRows\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_ownRows\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Memberships_ownRows\" ON \"Memberships\" IS 'gqlize:managed:2432422b17646f8cb5cae431f5dc7d72e8c4ea0fb6df0b68a3f9d7366f8d9950';\n  ELSE\n    ALTER POLICY \"Memberships_ownRows\" ON \"Memberships\" TO \"app_member\" USING (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Memberships_ownRows\" ON \"Memberships\" IS 'gqlize:managed:2432422b17646f8cb5cae431f5dc7d72e8c4ea0fb6df0b68a3f9d7366f8d9950';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_member_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_member_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Memberships_member_read\" ON \"Memberships\" IS 'gqlize:managed:ea80319e88ab5c3e09b3b9a8b1c91a92d335afe148447043495d460e062a16c7';\n  ELSIF _existing.description = 'gqlize:managed:ea80319e88ab5c3e09b3b9a8b1c91a92d335afe148447043495d460e062a16c7' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_member_read', 'Memberships';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_member_read\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_member_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Memberships_member_read\" ON \"Memberships\" IS 'gqlize:managed:ea80319e88ab5c3e09b3b9a8b1c91a92d335afe148447043495d460e062a16c7';\n  ELSE\n    ALTER POLICY \"Memberships_member_read\" ON \"Memberships\" TO \"app_member\" USING (\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Memberships_member_read\" ON \"Memberships\" IS 'gqlize:managed:ea80319e88ab5c3e09b3b9a8b1c91a92d335afe148447043495d460e062a16c7';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_member_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_member_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK ((\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))));\n    COMMENT ON POLICY \"Memberships_member_insert\" ON \"Memberships\" IS 'gqlize:managed:f0681bc026458c3c4c2c4e96297d7d0c7ec1b4c4081d085a7dd89b5b33050ac9';\n  ELSIF _existing.description = 'gqlize:managed:f0681bc026458c3c4c2c4e96297d7d0c7ec1b4c4081d085a7dd89b5b33050ac9' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_member_insert', 'Memberships';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_member_insert\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_member_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK ((\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))));\n    COMMENT ON POLICY \"Memberships_member_insert\" ON \"Memberships\" IS 'gqlize:managed:f0681bc026458c3c4c2c4e96297d7d0c7ec1b4c4081d085a7dd89b5b33050ac9';\n  ELSE\n    ALTER POLICY \"Memberships_member_insert\" ON \"Memberships\" TO \"app_member\" WITH CHECK ((\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))));\n    COMMENT ON POLICY \"Memberships_member_insert\" ON \"Memberships\" IS 'gqlize:managed:f0681bc026458c3c4c2c4e96297d7d0c7ec1b4c4081d085a7dd89b5b33050ac9';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_member_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_member_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Memberships_member_update\" ON \"Memberships\" IS 'gqlize:managed:e1c194198303488218a4b147df5039b1914e45094c5a44e68670079e673a58ae';\n  ELSIF _existing.description = 'gqlize:managed:e1c194198303488218a4b147df5039b1914e45094c5a44e68670079e673a58ae' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_member_update', 'Memberships';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_member_update\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_member_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Memberships_member_update\" ON \"Memberships\" IS 'gqlize:managed:e1c194198303488218a4b147df5039b1914e45094c5a44e68670079e673a58ae';\n  ELSE\n    ALTER POLICY \"Memberships_member_update\" ON \"Memberships\" TO \"app_member\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Memberships_member_update\" ON \"Memberships\" IS 'gqlize:managed:e1c194198303488218a4b147df5039b1914e45094c5a44e68670079e673a58ae';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_member_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_member_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING ((\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))));\n    COMMENT ON POLICY \"Memberships_member_delete\" ON \"Memberships\" IS 'gqlize:managed:c5fcdb52f942b727622d78546573dff7d193c6c79938702000036595b27ee9e5';\n  ELSIF _existing.description = 'gqlize:managed:c5fcdb52f942b727622d78546573dff7d193c6c79938702000036595b27ee9e5' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_member_delete', 'Memberships';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_member_delete\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_member_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING ((\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))));\n    COMMENT ON POLICY \"Memberships_member_delete\" ON \"Memberships\" IS 'gqlize:managed:c5fcdb52f942b727622d78546573dff7d193c6c79938702000036595b27ee9e5';\n  ELSE\n    ALTER POLICY \"Memberships_member_delete\" ON \"Memberships\" TO \"app_member\" USING ((\"Memberships\".\"tenantId\" = (SELECT nullif(current_setting('app.org_id', true), '')::uuid) AND NOT (\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer))));\n    COMMENT ON POLICY \"Memberships_member_delete\" ON \"Memberships\" IS 'gqlize:managed:c5fcdb52f942b727622d78546573dff7d193c6c79938702000036595b27ee9e5';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_admin_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_admin_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_read\" ON \"Memberships\" IS 'gqlize:managed:790e93970ea0ef4a3f9abb97912e49fee43736ada09cf549ea5fe5056d7cc80e';\n  ELSIF _existing.description = 'gqlize:managed:790e93970ea0ef4a3f9abb97912e49fee43736ada09cf549ea5fe5056d7cc80e' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_admin_read', 'Memberships';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_admin_read\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_admin_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_read\" ON \"Memberships\" IS 'gqlize:managed:790e93970ea0ef4a3f9abb97912e49fee43736ada09cf549ea5fe5056d7cc80e';\n  ELSE\n    ALTER POLICY \"Memberships_admin_read\" ON \"Memberships\" TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_read\" ON \"Memberships\" IS 'gqlize:managed:790e93970ea0ef4a3f9abb97912e49fee43736ada09cf549ea5fe5056d7cc80e';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_admin_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_admin_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_insert\" ON \"Memberships\" IS 'gqlize:managed:e5f0bd10608bf27e57b3954e765816d07c9e9da5cf1e840aa6bc5e5b9fbf55d0';\n  ELSIF _existing.description = 'gqlize:managed:e5f0bd10608bf27e57b3954e765816d07c9e9da5cf1e840aa6bc5e5b9fbf55d0' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_admin_insert', 'Memberships';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_admin_insert\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_admin_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_insert\" ON \"Memberships\" IS 'gqlize:managed:e5f0bd10608bf27e57b3954e765816d07c9e9da5cf1e840aa6bc5e5b9fbf55d0';\n  ELSE\n    ALTER POLICY \"Memberships_admin_insert\" ON \"Memberships\" TO \"app_admin\" WITH CHECK (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_insert\" ON \"Memberships\" IS 'gqlize:managed:e5f0bd10608bf27e57b3954e765816d07c9e9da5cf1e840aa6bc5e5b9fbf55d0';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_admin_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_admin_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)) WITH CHECK (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_update\" ON \"Memberships\" IS 'gqlize:managed:b6cfd63fc5afd0a62941869e3bf7ecf2a831a1bff4e0b8532591e80ec98b7406';\n  ELSIF _existing.description = 'gqlize:managed:b6cfd63fc5afd0a62941869e3bf7ecf2a831a1bff4e0b8532591e80ec98b7406' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_admin_update', 'Memberships';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_admin_update\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_admin_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)) WITH CHECK (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_update\" ON \"Memberships\" IS 'gqlize:managed:b6cfd63fc5afd0a62941869e3bf7ecf2a831a1bff4e0b8532591e80ec98b7406';\n  ELSE\n    ALTER POLICY \"Memberships_admin_update\" ON \"Memberships\" TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL)) WITH CHECK (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_update\" ON \"Memberships\" IS 'gqlize:managed:b6cfd63fc5afd0a62941869e3bf7ecf2a831a1bff4e0b8532591e80ec98b7406';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_admin_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_admin_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_delete\" ON \"Memberships\" IS 'gqlize:managed:410858351f59156fe41a250a6422110ec0be9143e86dca65466c38eb23b92dcd';\n  ELSIF _existing.description = 'gqlize:managed:410858351f59156fe41a250a6422110ec0be9143e86dca65466c38eb23b92dcd' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_admin_delete', 'Memberships';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_admin_delete\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_admin_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_delete\" ON \"Memberships\" IS 'gqlize:managed:410858351f59156fe41a250a6422110ec0be9143e86dca65466c38eb23b92dcd';\n  ELSE\n    ALTER POLICY \"Memberships_admin_delete\" ON \"Memberships\" TO \"app_admin\" USING (EXISTS (SELECT 1 FROM \"app\".\"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Memberships\".\"userId\" AND \"_rls0\".\"name\" = 'root' AND \"_rls0\".\"active\" = TRUE AND \"_rls0\".\"level\" = 3 AND \"_rls0\".\"deletedAt\" = NULL));\n    COMMENT ON POLICY \"Memberships_admin_delete\" ON \"Memberships\" IS 'gqlize:managed:410858351f59156fe41a250a6422110ec0be9143e86dca65466c38eb23b92dcd';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_odd_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_odd_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_odd\" USING (NOT (\"Memberships\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))));\n    COMMENT ON POLICY \"Memberships_odd_read\" ON \"Memberships\" IS 'gqlize:managed:d50ffac49a1a760a3cf7965e8df431869752837278dd8200254b57debc75b003';\n  ELSIF _existing.description = 'gqlize:managed:d50ffac49a1a760a3cf7965e8df431869752837278dd8200254b57debc75b003' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_odd_read', 'Memberships';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_odd_read\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_odd_read\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR SELECT TO \"app_odd\" USING (NOT (\"Memberships\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))));\n    COMMENT ON POLICY \"Memberships_odd_read\" ON \"Memberships\" IS 'gqlize:managed:d50ffac49a1a760a3cf7965e8df431869752837278dd8200254b57debc75b003';\n  ELSE\n    ALTER POLICY \"Memberships_odd_read\" ON \"Memberships\" TO \"app_odd\" USING (NOT (\"Memberships\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))));\n    COMMENT ON POLICY \"Memberships_odd_read\" ON \"Memberships\" IS 'gqlize:managed:d50ffac49a1a760a3cf7965e8df431869752837278dd8200254b57debc75b003';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_odd_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_odd_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_insert\" ON \"Memberships\" IS 'gqlize:managed:fa84db101d691244ef98c7276d7ae899cdc7c51c95d304c16e6a0c847d65a48f';\n  ELSIF _existing.description = 'gqlize:managed:fa84db101d691244ef98c7276d7ae899cdc7c51c95d304c16e6a0c847d65a48f' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_odd_insert', 'Memberships';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_odd_insert\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_odd_insert\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_insert\" ON \"Memberships\" IS 'gqlize:managed:fa84db101d691244ef98c7276d7ae899cdc7c51c95d304c16e6a0c847d65a48f';\n  ELSE\n    ALTER POLICY \"Memberships_odd_insert\" ON \"Memberships\" TO \"app_odd\" WITH CHECK ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_insert\" ON \"Memberships\" IS 'gqlize:managed:fa84db101d691244ef98c7276d7ae899cdc7c51c95d304c16e6a0c847d65a48f';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_odd_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_odd_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE)) WITH CHECK ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_update\" ON \"Memberships\" IS 'gqlize:managed:bb4ed38a9f3ee834b1d457f99043a62b73494f1f63af1ac41ba6bf48fbded159';\n  ELSIF _existing.description = 'gqlize:managed:bb4ed38a9f3ee834b1d457f99043a62b73494f1f63af1ac41ba6bf48fbded159' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_odd_update', 'Memberships';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_odd_update\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_odd_update\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE)) WITH CHECK ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_update\" ON \"Memberships\" IS 'gqlize:managed:bb4ed38a9f3ee834b1d457f99043a62b73494f1f63af1ac41ba6bf48fbded159';\n  ELSE\n    ALTER POLICY \"Memberships_odd_update\" ON \"Memberships\" TO \"app_odd\" USING ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE)) WITH CHECK ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_update\" ON \"Memberships\" IS 'gqlize:managed:bb4ed38a9f3ee834b1d457f99043a62b73494f1f63af1ac41ba6bf48fbded159';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass AND p.polname = 'Memberships_odd_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Memberships_odd_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_delete\" ON \"Memberships\" IS 'gqlize:managed:0f12e30e903868322547295f7ac7772a104857f7ad02fe05427c7f060fbbc7f7';\n  ELSIF _existing.description = 'gqlize:managed:0f12e30e903868322547295f7ac7772a104857f7ad02fe05427c7f060fbbc7f7' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Memberships_odd_delete', 'Memberships';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Memberships_odd_delete\" ON \"Memberships\";\n    CREATE POLICY \"Memberships_odd_delete\" ON \"app\".\"Memberships\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_delete\" ON \"Memberships\" IS 'gqlize:managed:0f12e30e903868322547295f7ac7772a104857f7ad02fe05427c7f060fbbc7f7';\n  ELSE\n    ALTER POLICY \"Memberships_odd_delete\" ON \"Memberships\" TO \"app_odd\" USING ((\"Memberships\".\"userId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR TRUE));\n    COMMENT ON POLICY \"Memberships_odd_delete\" ON \"Memberships\" IS 'gqlize:managed:0f12e30e903868322547295f7ac7772a104857f7ad02fe05427c7f060fbbc7f7';\n  END IF;\nEND $$;\n\n-- Remove stale managed policies on Memberships\nDO $$ DECLARE\n  _pol RECORD;\nBEGIN\n  FOR _pol IN\n    SELECT p.polname, d.description FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Memberships\"'::regclass\n  LOOP\n    IF _pol.description LIKE 'gqlize:managed:%'\n       AND _pol.polname NOT IN ('Memberships_ownRows', 'Memberships_member_read', 'Memberships_member_insert', 'Memberships_member_update', 'Memberships_member_delete', 'Memberships_admin_read', 'Memberships_admin_insert', 'Memberships_admin_update', 'Memberships_admin_delete', 'Memberships_odd_read', 'Memberships_odd_insert', 'Memberships_odd_update', 'Memberships_odd_delete', 'Memberships__gqlize_rls_marker') THEN\n      EXECUTE format('DROP POLICY %I ON \"Memberships\"', _pol.polname);\n    END IF;\n  END LOOP;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '\"Docs\"'::regclass) THEN\n    ALTER TABLE \"Docs\" ENABLE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relforcerowsecurity FROM pg_class WHERE oid = '\"Docs\"'::regclass) THEN\n    ALTER TABLE \"Docs\" FORCE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Docs\"'::regclass AND polname = 'Docs__gqlize_rls_marker' AND polpermissive) THEN\n    DROP POLICY \"Docs__gqlize_rls_marker\" ON \"Docs\";\n  END IF;\n  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Docs\"'::regclass AND polname = 'Docs__gqlize_rls_marker') THEN\n    CREATE POLICY \"Docs__gqlize_rls_marker\" ON \"Docs\" AS RESTRICTIVE FOR ALL TO PUBLIC USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Docs__gqlize_rls_marker\" ON \"Docs\" IS 'gqlize:rls';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Docs\"'::regclass AND p.polname = 'Docs_member_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Docs_member_read\" ON \"app\".\"Docs\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING ((\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR COALESCE(\"Docs\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_59ee2298c208f76e\"()), FALSE)));\n    COMMENT ON POLICY \"Docs_member_read\" ON \"Docs\" IS 'gqlize:managed:d61a9b4a33247b729b2d73b2c5e45d94503328e58f634a85e21597591f572621';\n  ELSIF _existing.description = 'gqlize:managed:d61a9b4a33247b729b2d73b2c5e45d94503328e58f634a85e21597591f572621' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Docs_member_read', 'Docs';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Docs_member_read\" ON \"Docs\";\n    CREATE POLICY \"Docs_member_read\" ON \"app\".\"Docs\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING ((\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR COALESCE(\"Docs\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_59ee2298c208f76e\"()), FALSE)));\n    COMMENT ON POLICY \"Docs_member_read\" ON \"Docs\" IS 'gqlize:managed:d61a9b4a33247b729b2d73b2c5e45d94503328e58f634a85e21597591f572621';\n  ELSE\n    ALTER POLICY \"Docs_member_read\" ON \"Docs\" TO \"app_member\" USING ((\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer) OR COALESCE(\"Docs\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_59ee2298c208f76e\"()), FALSE)));\n    COMMENT ON POLICY \"Docs_member_read\" ON \"Docs\" IS 'gqlize:managed:d61a9b4a33247b729b2d73b2c5e45d94503328e58f634a85e21597591f572621';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Docs\"'::regclass AND p.polname = 'Docs_member_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Docs_member_insert\" ON \"app\".\"Docs\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Docs_member_insert\" ON \"Docs\" IS 'gqlize:managed:f292ea05da269352de01dff5b29dc3ec1730ce1ddce2df21cb30ac66ec2f1af7';\n  ELSIF _existing.description = 'gqlize:managed:f292ea05da269352de01dff5b29dc3ec1730ce1ddce2df21cb30ac66ec2f1af7' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Docs_member_insert', 'Docs';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Docs_member_insert\" ON \"Docs\";\n    CREATE POLICY \"Docs_member_insert\" ON \"app\".\"Docs\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Docs_member_insert\" ON \"Docs\" IS 'gqlize:managed:f292ea05da269352de01dff5b29dc3ec1730ce1ddce2df21cb30ac66ec2f1af7';\n  ELSE\n    ALTER POLICY \"Docs_member_insert\" ON \"Docs\" TO \"app_member\" WITH CHECK (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Docs_member_insert\" ON \"Docs\" IS 'gqlize:managed:f292ea05da269352de01dff5b29dc3ec1730ce1ddce2df21cb30ac66ec2f1af7';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Docs\"'::regclass AND p.polname = 'Docs_member_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Docs_member_update\" ON \"app\".\"Docs\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)) WITH CHECK (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Docs_member_update\" ON \"Docs\" IS 'gqlize:managed:3ee5169fd26a4d8c971946df562b5c6123668010b463440fd68e9fb172ff4ddf';\n  ELSIF _existing.description = 'gqlize:managed:3ee5169fd26a4d8c971946df562b5c6123668010b463440fd68e9fb172ff4ddf' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Docs_member_update', 'Docs';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Docs_member_update\" ON \"Docs\";\n    CREATE POLICY \"Docs_member_update\" ON \"app\".\"Docs\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)) WITH CHECK (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Docs_member_update\" ON \"Docs\" IS 'gqlize:managed:3ee5169fd26a4d8c971946df562b5c6123668010b463440fd68e9fb172ff4ddf';\n  ELSE\n    ALTER POLICY \"Docs_member_update\" ON \"Docs\" TO \"app_member\" USING (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)) WITH CHECK (\"Docs\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Docs_member_update\" ON \"Docs\" IS 'gqlize:managed:3ee5169fd26a4d8c971946df562b5c6123668010b463440fd68e9fb172ff4ddf';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Docs\"'::regclass AND p.polname = 'Docs_admin_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Docs_admin_read\" ON \"app\".\"Docs\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Docs_admin_read\" ON \"Docs\" IS 'gqlize:managed:de92ef777c28c7aeb311149c6250a9c67ec7b503583b7abb92d0955775d049e6';\n  ELSIF _existing.description = 'gqlize:managed:de92ef777c28c7aeb311149c6250a9c67ec7b503583b7abb92d0955775d049e6' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Docs_admin_read', 'Docs';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Docs_admin_read\" ON \"Docs\";\n    CREATE POLICY \"Docs_admin_read\" ON \"app\".\"Docs\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Docs_admin_read\" ON \"Docs\" IS 'gqlize:managed:de92ef777c28c7aeb311149c6250a9c67ec7b503583b7abb92d0955775d049e6';\n  ELSE\n    ALTER POLICY \"Docs_admin_read\" ON \"Docs\" TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Docs_admin_read\" ON \"Docs\" IS 'gqlize:managed:de92ef777c28c7aeb311149c6250a9c67ec7b503583b7abb92d0955775d049e6';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Docs\"'::regclass AND p.polname = 'Docs_admin_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Docs_admin_insert\" ON \"app\".\"Docs\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Docs_admin_insert\" ON \"Docs\" IS 'gqlize:managed:fef03650e74fa92a82706916e5a0af494293da6c85374f896096281875b25de3';\n  ELSIF _existing.description = 'gqlize:managed:fef03650e74fa92a82706916e5a0af494293da6c85374f896096281875b25de3' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Docs_admin_insert', 'Docs';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Docs_admin_insert\" ON \"Docs\";\n    CREATE POLICY \"Docs_admin_insert\" ON \"app\".\"Docs\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Docs_admin_insert\" ON \"Docs\" IS 'gqlize:managed:fef03650e74fa92a82706916e5a0af494293da6c85374f896096281875b25de3';\n  ELSE\n    ALTER POLICY \"Docs_admin_insert\" ON \"Docs\" TO \"app_admin\" WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Docs_admin_insert\" ON \"Docs\" IS 'gqlize:managed:fef03650e74fa92a82706916e5a0af494293da6c85374f896096281875b25de3';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Docs\"'::regclass AND p.polname = 'Docs_admin_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Docs_admin_update\" ON \"app\".\"Docs\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Docs_admin_update\" ON \"Docs\" IS 'gqlize:managed:08e0a1b076ac072b87043fea365cc7d67ff2ea00e371d6ddeea543182e7fe159';\n  ELSIF _existing.description = 'gqlize:managed:08e0a1b076ac072b87043fea365cc7d67ff2ea00e371d6ddeea543182e7fe159' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Docs_admin_update', 'Docs';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Docs_admin_update\" ON \"Docs\";\n    CREATE POLICY \"Docs_admin_update\" ON \"app\".\"Docs\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Docs_admin_update\" ON \"Docs\" IS 'gqlize:managed:08e0a1b076ac072b87043fea365cc7d67ff2ea00e371d6ddeea543182e7fe159';\n  ELSE\n    ALTER POLICY \"Docs_admin_update\" ON \"Docs\" TO \"app_admin\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Docs_admin_update\" ON \"Docs\" IS 'gqlize:managed:08e0a1b076ac072b87043fea365cc7d67ff2ea00e371d6ddeea543182e7fe159';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Docs\"'::regclass AND p.polname = 'Docs_admin_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Docs_admin_delete\" ON \"app\".\"Docs\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Docs_admin_delete\" ON \"Docs\" IS 'gqlize:managed:e16cac14500aa972b1c440859ef11cd24efeb3acb492ed6180ea51801d25b7f3';\n  ELSIF _existing.description = 'gqlize:managed:e16cac14500aa972b1c440859ef11cd24efeb3acb492ed6180ea51801d25b7f3' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Docs_admin_delete', 'Docs';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Docs_admin_delete\" ON \"Docs\";\n    CREATE POLICY \"Docs_admin_delete\" ON \"app\".\"Docs\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Docs_admin_delete\" ON \"Docs\" IS 'gqlize:managed:e16cac14500aa972b1c440859ef11cd24efeb3acb492ed6180ea51801d25b7f3';\n  ELSE\n    ALTER POLICY \"Docs_admin_delete\" ON \"Docs\" TO \"app_admin\" USING (TRUE);\n    COMMENT ON POLICY \"Docs_admin_delete\" ON \"Docs\" IS 'gqlize:managed:e16cac14500aa972b1c440859ef11cd24efeb3acb492ed6180ea51801d25b7f3';\n  END IF;\nEND $$;\n\n-- Remove stale managed policies on Docs\nDO $$ DECLARE\n  _pol RECORD;\nBEGIN\n  FOR _pol IN\n    SELECT p.polname, d.description FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Docs\"'::regclass\n  LOOP\n    IF _pol.description LIKE 'gqlize:managed:%'\n       AND _pol.polname NOT IN ('Docs_member_read', 'Docs_member_insert', 'Docs_member_update', 'Docs_admin_read', 'Docs_admin_insert', 'Docs_admin_update', 'Docs_admin_delete', 'Docs__gqlize_rls_marker') THEN\n      EXECUTE format('DROP POLICY %I ON \"Docs\"', _pol.polname);\n    END IF;\n  END LOOP;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '\"Tags\"'::regclass) THEN\n    ALTER TABLE \"Tags\" ENABLE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relforcerowsecurity FROM pg_class WHERE oid = '\"Tags\"'::regclass) THEN\n    ALTER TABLE \"Tags\" FORCE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Tags\"'::regclass AND polname = 'Tags__gqlize_rls_marker' AND polpermissive) THEN\n    DROP POLICY \"Tags__gqlize_rls_marker\" ON \"Tags\";\n  END IF;\n  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Tags\"'::regclass AND polname = 'Tags__gqlize_rls_marker') THEN\n    CREATE POLICY \"Tags__gqlize_rls_marker\" ON \"Tags\" AS RESTRICTIVE FOR ALL TO PUBLIC USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Tags__gqlize_rls_marker\" ON \"Tags\" IS 'gqlize:rls';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass AND p.polname = 'Tags_member_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Tags_member_read\" ON \"app\".\"Tags\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (TRUE);\n    COMMENT ON POLICY \"Tags_member_read\" ON \"Tags\" IS 'gqlize:managed:b9c973f2cb7288bc6c1407d61b658451c5cdc4873d418a5f68e08d47aa9df80f';\n  ELSIF _existing.description = 'gqlize:managed:b9c973f2cb7288bc6c1407d61b658451c5cdc4873d418a5f68e08d47aa9df80f' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Tags_member_read', 'Tags';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Tags_member_read\" ON \"Tags\";\n    CREATE POLICY \"Tags_member_read\" ON \"app\".\"Tags\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (TRUE);\n    COMMENT ON POLICY \"Tags_member_read\" ON \"Tags\" IS 'gqlize:managed:b9c973f2cb7288bc6c1407d61b658451c5cdc4873d418a5f68e08d47aa9df80f';\n  ELSE\n    ALTER POLICY \"Tags_member_read\" ON \"Tags\" TO \"app_member\" USING (TRUE);\n    COMMENT ON POLICY \"Tags_member_read\" ON \"Tags\" IS 'gqlize:managed:b9c973f2cb7288bc6c1407d61b658451c5cdc4873d418a5f68e08d47aa9df80f';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass AND p.polname = 'Tags_member_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Tags_member_insert\" ON \"app\".\"Tags\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Tags_member_insert\" ON \"Tags\" IS 'gqlize:managed:c714a3fade29da95c534b55eae7ec12892daffc3d79231cafffc60729c9edde9';\n  ELSIF _existing.description = 'gqlize:managed:c714a3fade29da95c534b55eae7ec12892daffc3d79231cafffc60729c9edde9' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Tags_member_insert', 'Tags';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Tags_member_insert\" ON \"Tags\";\n    CREATE POLICY \"Tags_member_insert\" ON \"app\".\"Tags\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Tags_member_insert\" ON \"Tags\" IS 'gqlize:managed:c714a3fade29da95c534b55eae7ec12892daffc3d79231cafffc60729c9edde9';\n  ELSE\n    ALTER POLICY \"Tags_member_insert\" ON \"Tags\" TO \"app_member\" WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Tags_member_insert\" ON \"Tags\" IS 'gqlize:managed:c714a3fade29da95c534b55eae7ec12892daffc3d79231cafffc60729c9edde9';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass AND p.polname = 'Tags_member_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Tags_member_update\" ON \"app\".\"Tags\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Tags_member_update\" ON \"Tags\" IS 'gqlize:managed:ee811da7647a21b94c20ca841a8a13441d5aff5305747b043111696bcbefb297';\n  ELSIF _existing.description = 'gqlize:managed:ee811da7647a21b94c20ca841a8a13441d5aff5305747b043111696bcbefb297' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Tags_member_update', 'Tags';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Tags_member_update\" ON \"Tags\";\n    CREATE POLICY \"Tags_member_update\" ON \"app\".\"Tags\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Tags_member_update\" ON \"Tags\" IS 'gqlize:managed:ee811da7647a21b94c20ca841a8a13441d5aff5305747b043111696bcbefb297';\n  ELSE\n    ALTER POLICY \"Tags_member_update\" ON \"Tags\" TO \"app_member\" USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Tags_member_update\" ON \"Tags\" IS 'gqlize:managed:ee811da7647a21b94c20ca841a8a13441d5aff5305747b043111696bcbefb297';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass AND p.polname = 'Tags_member_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Tags_member_delete\" ON \"app\".\"Tags\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (TRUE);\n    COMMENT ON POLICY \"Tags_member_delete\" ON \"Tags\" IS 'gqlize:managed:c447cadf6811cf01736eff3f6b9553f795dc493d930e6454d65183c94e2111b1';\n  ELSIF _existing.description = 'gqlize:managed:c447cadf6811cf01736eff3f6b9553f795dc493d930e6454d65183c94e2111b1' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Tags_member_delete', 'Tags';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Tags_member_delete\" ON \"Tags\";\n    CREATE POLICY \"Tags_member_delete\" ON \"app\".\"Tags\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (TRUE);\n    COMMENT ON POLICY \"Tags_member_delete\" ON \"Tags\" IS 'gqlize:managed:c447cadf6811cf01736eff3f6b9553f795dc493d930e6454d65183c94e2111b1';\n  ELSE\n    ALTER POLICY \"Tags_member_delete\" ON \"Tags\" TO \"app_member\" USING (TRUE);\n    COMMENT ON POLICY \"Tags_member_delete\" ON \"Tags\" IS 'gqlize:managed:c447cadf6811cf01736eff3f6b9553f795dc493d930e6454d65183c94e2111b1';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass AND p.polname = 'Tags_odd_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Tags_odd_read\" ON \"app\".\"Tags\" AS PERMISSIVE FOR SELECT TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_read\" ON \"Tags\" IS 'gqlize:managed:e3fd60dcde1d72fd5b5d58e97c0937ed6a756cdea2a10a9848f977f94ad85ac5';\n  ELSIF _existing.description = 'gqlize:managed:e3fd60dcde1d72fd5b5d58e97c0937ed6a756cdea2a10a9848f977f94ad85ac5' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Tags_odd_read', 'Tags';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Tags_odd_read\" ON \"Tags\";\n    CREATE POLICY \"Tags_odd_read\" ON \"app\".\"Tags\" AS PERMISSIVE FOR SELECT TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_read\" ON \"Tags\" IS 'gqlize:managed:e3fd60dcde1d72fd5b5d58e97c0937ed6a756cdea2a10a9848f977f94ad85ac5';\n  ELSE\n    ALTER POLICY \"Tags_odd_read\" ON \"Tags\" TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_read\" ON \"Tags\" IS 'gqlize:managed:e3fd60dcde1d72fd5b5d58e97c0937ed6a756cdea2a10a9848f977f94ad85ac5';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass AND p.polname = 'Tags_odd_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Tags_odd_insert\" ON \"app\".\"Tags\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_insert\" ON \"Tags\" IS 'gqlize:managed:1247f164817d834b9cb00a824504126d3828dfa1297d2b17e904cf20a6c7f9ef';\n  ELSIF _existing.description = 'gqlize:managed:1247f164817d834b9cb00a824504126d3828dfa1297d2b17e904cf20a6c7f9ef' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Tags_odd_insert', 'Tags';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Tags_odd_insert\" ON \"Tags\";\n    CREATE POLICY \"Tags_odd_insert\" ON \"app\".\"Tags\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_insert\" ON \"Tags\" IS 'gqlize:managed:1247f164817d834b9cb00a824504126d3828dfa1297d2b17e904cf20a6c7f9ef';\n  ELSE\n    ALTER POLICY \"Tags_odd_insert\" ON \"Tags\" TO \"app_odd\" WITH CHECK (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_insert\" ON \"Tags\" IS 'gqlize:managed:1247f164817d834b9cb00a824504126d3828dfa1297d2b17e904cf20a6c7f9ef';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass AND p.polname = 'Tags_odd_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Tags_odd_update\" ON \"app\".\"Tags\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)) WITH CHECK (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_update\" ON \"Tags\" IS 'gqlize:managed:4e2fb3719e7ed7d1053212ef2817ab6535fb362c553e8cafb1ef098633f30cb6';\n  ELSIF _existing.description = 'gqlize:managed:4e2fb3719e7ed7d1053212ef2817ab6535fb362c553e8cafb1ef098633f30cb6' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Tags_odd_update', 'Tags';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Tags_odd_update\" ON \"Tags\";\n    CREATE POLICY \"Tags_odd_update\" ON \"app\".\"Tags\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)) WITH CHECK (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_update\" ON \"Tags\" IS 'gqlize:managed:4e2fb3719e7ed7d1053212ef2817ab6535fb362c553e8cafb1ef098633f30cb6';\n  ELSE\n    ALTER POLICY \"Tags_odd_update\" ON \"Tags\" TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer)) WITH CHECK (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_update\" ON \"Tags\" IS 'gqlize:managed:4e2fb3719e7ed7d1053212ef2817ab6535fb362c553e8cafb1ef098633f30cb6';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass AND p.polname = 'Tags_odd_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Tags_odd_delete\" ON \"app\".\"Tags\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_delete\" ON \"Tags\" IS 'gqlize:managed:19b37fe98aebd9dfea94ed562c52953aab7779b67832eb4693165129e9f098dc';\n  ELSIF _existing.description = 'gqlize:managed:19b37fe98aebd9dfea94ed562c52953aab7779b67832eb4693165129e9f098dc' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Tags_odd_delete', 'Tags';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Tags_odd_delete\" ON \"Tags\";\n    CREATE POLICY \"Tags_odd_delete\" ON \"app\".\"Tags\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_delete\" ON \"Tags\" IS 'gqlize:managed:19b37fe98aebd9dfea94ed562c52953aab7779b67832eb4693165129e9f098dc';\n  ELSE\n    ALTER POLICY \"Tags_odd_delete\" ON \"Tags\" TO \"app_odd\" USING (\"Tags\".\"ownerId\" = (SELECT nullif(current_setting('app.user_id', true), '')::integer));\n    COMMENT ON POLICY \"Tags_odd_delete\" ON \"Tags\" IS 'gqlize:managed:19b37fe98aebd9dfea94ed562c52953aab7779b67832eb4693165129e9f098dc';\n  END IF;\nEND $$;\n\n-- Remove stale managed policies on Tags\nDO $$ DECLARE\n  _pol RECORD;\nBEGIN\n  FOR _pol IN\n    SELECT p.polname, d.description FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Tags\"'::regclass\n  LOOP\n    IF _pol.description LIKE 'gqlize:managed:%'\n       AND _pol.polname NOT IN ('Tags_member_read', 'Tags_member_insert', 'Tags_member_update', 'Tags_member_delete', 'Tags_odd_read', 'Tags_odd_insert', 'Tags_odd_update', 'Tags_odd_delete', 'Tags__gqlize_rls_marker') THEN\n      EXECUTE format('DROP POLICY %I ON \"Tags\"', _pol.polname);\n    END IF;\n  END LOOP;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '\"Secrets\"'::regclass) THEN\n    ALTER TABLE \"Secrets\" ENABLE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relforcerowsecurity FROM pg_class WHERE oid = '\"Secrets\"'::regclass) THEN\n    ALTER TABLE \"Secrets\" FORCE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Secrets\"'::regclass AND polname = 'Secrets__gqlize_rls_marker' AND polpermissive) THEN\n    DROP POLICY \"Secrets__gqlize_rls_marker\" ON \"Secrets\";\n  END IF;\n  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Secrets\"'::regclass AND polname = 'Secrets__gqlize_rls_marker') THEN\n    CREATE POLICY \"Secrets__gqlize_rls_marker\" ON \"Secrets\" AS RESTRICTIVE FOR ALL TO PUBLIC USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Secrets__gqlize_rls_marker\" ON \"Secrets\" IS 'gqlize:rls';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Secrets\"'::regclass AND p.polname = 'Secrets_odd_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Secrets_odd_insert\" ON \"app\".\"Secrets\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Secrets_odd_insert\" ON \"Secrets\" IS 'gqlize:managed:6916ef721c24948d24d4a68f840789f772133219ab9f8e50be2bcf1770f35d64';\n  ELSIF _existing.description = 'gqlize:managed:6916ef721c24948d24d4a68f840789f772133219ab9f8e50be2bcf1770f35d64' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Secrets_odd_insert', 'Secrets';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Secrets_odd_insert\" ON \"Secrets\";\n    CREATE POLICY \"Secrets_odd_insert\" ON \"app\".\"Secrets\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Secrets_odd_insert\" ON \"Secrets\" IS 'gqlize:managed:6916ef721c24948d24d4a68f840789f772133219ab9f8e50be2bcf1770f35d64';\n  ELSE\n    ALTER POLICY \"Secrets_odd_insert\" ON \"Secrets\" TO \"app_odd\" WITH CHECK (\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Secrets_odd_insert\" ON \"Secrets\" IS 'gqlize:managed:6916ef721c24948d24d4a68f840789f772133219ab9f8e50be2bcf1770f35d64';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Secrets\"'::regclass AND p.polname = 'Secrets_odd_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Secrets_odd_delete\" ON \"app\".\"Secrets\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Secrets_odd_delete\" ON \"Secrets\" IS 'gqlize:managed:27ddf59364ec60e8afd452b822749aa850d48c34c9577d12205288f44d3de5a0';\n  ELSIF _existing.description = 'gqlize:managed:27ddf59364ec60e8afd452b822749aa850d48c34c9577d12205288f44d3de5a0' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Secrets_odd_delete', 'Secrets';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Secrets_odd_delete\" ON \"Secrets\";\n    CREATE POLICY \"Secrets_odd_delete\" ON \"app\".\"Secrets\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Secrets_odd_delete\" ON \"Secrets\" IS 'gqlize:managed:27ddf59364ec60e8afd452b822749aa850d48c34c9577d12205288f44d3de5a0';\n  ELSE\n    ALTER POLICY \"Secrets_odd_delete\" ON \"Secrets\" TO \"app_odd\" USING (\"Secrets\".\"tenantId\" = (SELECT nullif(current_setting('app.tenant_id', true), '')::uuid));\n    COMMENT ON POLICY \"Secrets_odd_delete\" ON \"Secrets\" IS 'gqlize:managed:27ddf59364ec60e8afd452b822749aa850d48c34c9577d12205288f44d3de5a0';\n  END IF;\nEND $$;\n\n-- Remove stale managed policies on Secrets\nDO $$ DECLARE\n  _pol RECORD;\nBEGIN\n  FOR _pol IN\n    SELECT p.polname, d.description FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Secrets\"'::regclass\n  LOOP\n    IF _pol.description LIKE 'gqlize:managed:%'\n       AND _pol.polname NOT IN ('Secrets_odd_insert', 'Secrets_odd_delete', 'Secrets__gqlize_rls_marker') THEN\n      EXECUTE format('DROP POLICY %I ON \"Secrets\"', _pol.polname);\n    END IF;\n  END LOOP;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '\"Notes\"'::regclass) THEN\n    ALTER TABLE \"Notes\" ENABLE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF NOT (SELECT relforcerowsecurity FROM pg_class WHERE oid = '\"Notes\"'::regclass) THEN\n    ALTER TABLE \"Notes\" FORCE ROW LEVEL SECURITY;\n  END IF;\nEND $$;\n\nDO $$ BEGIN\n  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Notes\"'::regclass AND polname = 'Notes__gqlize_rls_marker' AND polpermissive) THEN\n    DROP POLICY \"Notes__gqlize_rls_marker\" ON \"Notes\";\n  END IF;\n  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '\"Notes\"'::regclass AND polname = 'Notes__gqlize_rls_marker') THEN\n    CREATE POLICY \"Notes__gqlize_rls_marker\" ON \"Notes\" AS RESTRICTIVE FOR ALL TO PUBLIC USING (TRUE) WITH CHECK (TRUE);\n    COMMENT ON POLICY \"Notes__gqlize_rls_marker\" ON \"Notes\" IS 'gqlize:rls';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_member_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_member_read\" ON \"app\".\"Notes\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_read\" ON \"Notes\" IS 'gqlize:managed:2d886b8723452fe7296cb6f852a546c9d901b44cfdd597ad780bcad5cbfb1e17';\n  ELSIF _existing.description = 'gqlize:managed:2d886b8723452fe7296cb6f852a546c9d901b44cfdd597ad780bcad5cbfb1e17' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_member_read', 'Notes';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_member_read\" ON \"Notes\";\n    CREATE POLICY \"Notes_member_read\" ON \"app\".\"Notes\" AS PERMISSIVE FOR SELECT TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_read\" ON \"Notes\" IS 'gqlize:managed:2d886b8723452fe7296cb6f852a546c9d901b44cfdd597ad780bcad5cbfb1e17';\n  ELSE\n    ALTER POLICY \"Notes_member_read\" ON \"Notes\" TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_read\" ON \"Notes\" IS 'gqlize:managed:2d886b8723452fe7296cb6f852a546c9d901b44cfdd597ad780bcad5cbfb1e17';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_member_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_member_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_insert\" ON \"Notes\" IS 'gqlize:managed:cbc31555d6531a14cf571e9aef3574e4329702336f2d56855fc550486f1cbd5f';\n  ELSIF _existing.description = 'gqlize:managed:cbc31555d6531a14cf571e9aef3574e4329702336f2d56855fc550486f1cbd5f' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_member_insert', 'Notes';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_member_insert\" ON \"Notes\";\n    CREATE POLICY \"Notes_member_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_member\" WITH CHECK (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_insert\" ON \"Notes\" IS 'gqlize:managed:cbc31555d6531a14cf571e9aef3574e4329702336f2d56855fc550486f1cbd5f';\n  ELSE\n    ALTER POLICY \"Notes_member_insert\" ON \"Notes\" TO \"app_member\" WITH CHECK (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_insert\" ON \"Notes\" IS 'gqlize:managed:cbc31555d6531a14cf571e9aef3574e4329702336f2d56855fc550486f1cbd5f';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_member_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_member_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))) WITH CHECK (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_update\" ON \"Notes\" IS 'gqlize:managed:25c23bb03646e13e183e01bf16d32c8c4392dbb32d44f23e526b316a197cccdb';\n  ELSIF _existing.description = 'gqlize:managed:25c23bb03646e13e183e01bf16d32c8c4392dbb32d44f23e526b316a197cccdb' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_member_update', 'Notes';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_member_update\" ON \"Notes\";\n    CREATE POLICY \"Notes_member_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))) WITH CHECK (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_update\" ON \"Notes\" IS 'gqlize:managed:25c23bb03646e13e183e01bf16d32c8c4392dbb32d44f23e526b316a197cccdb';\n  ELSE\n    ALTER POLICY \"Notes_member_update\" ON \"Notes\" TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[]))) WITH CHECK (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_update\" ON \"Notes\" IS 'gqlize:managed:25c23bb03646e13e183e01bf16d32c8c4392dbb32d44f23e526b316a197cccdb';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_member_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_member_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_delete\" ON \"Notes\" IS 'gqlize:managed:a2673498c1cf8175b6f94ab5f5da6eadb4c7f9b425537cead4678718ff373ad3';\n  ELSIF _existing.description = 'gqlize:managed:a2673498c1cf8175b6f94ab5f5da6eadb4c7f9b425537cead4678718ff373ad3' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_member_delete', 'Notes';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_member_delete\" ON \"Notes\";\n    CREATE POLICY \"Notes_member_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_delete\" ON \"Notes\" IS 'gqlize:managed:a2673498c1cf8175b6f94ab5f5da6eadb4c7f9b425537cead4678718ff373ad3';\n  ELSE\n    ALTER POLICY \"Notes_member_delete\" ON \"Notes\" TO \"app_member\" USING (\"Notes\".\"groupId\" = ANY((SELECT string_to_array(nullif(current_setting('app.group_ids', true), ''), ',')::uuid[])));\n    COMMENT ON POLICY \"Notes_member_delete\" ON \"Notes\" IS 'gqlize:managed:a2673498c1cf8175b6f94ab5f5da6eadb4c7f9b425537cead4678718ff373ad3';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_admin_read';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_admin_read\" ON \"app\".\"Notes\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_read\" ON \"Notes\" IS 'gqlize:managed:2dfb5584a3404e9c29ea019f022e37267f394aba4ef0a7e9006c4956c1e5a650';\n  ELSIF _existing.description = 'gqlize:managed:2dfb5584a3404e9c29ea019f022e37267f394aba4ef0a7e9006c4956c1e5a650' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_admin_read', 'Notes';\n  ELSIF _existing.polcmd <> 'r' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_admin_read\" ON \"Notes\";\n    CREATE POLICY \"Notes_admin_read\" ON \"app\".\"Notes\" AS PERMISSIVE FOR SELECT TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_read\" ON \"Notes\" IS 'gqlize:managed:2dfb5584a3404e9c29ea019f022e37267f394aba4ef0a7e9006c4956c1e5a650';\n  ELSE\n    ALTER POLICY \"Notes_admin_read\" ON \"Notes\" TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_read\" ON \"Notes\" IS 'gqlize:managed:2dfb5584a3404e9c29ea019f022e37267f394aba4ef0a7e9006c4956c1e5a650';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_admin_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_admin_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_insert\" ON \"Notes\" IS 'gqlize:managed:e0e71cb098c0c282703585578d6b87b498191f407923d7f3ec783842c9ce235b';\n  ELSIF _existing.description = 'gqlize:managed:e0e71cb098c0c282703585578d6b87b498191f407923d7f3ec783842c9ce235b' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_admin_insert', 'Notes';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_admin_insert\" ON \"Notes\";\n    CREATE POLICY \"Notes_admin_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_admin\" WITH CHECK (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_insert\" ON \"Notes\" IS 'gqlize:managed:e0e71cb098c0c282703585578d6b87b498191f407923d7f3ec783842c9ce235b';\n  ELSE\n    ALTER POLICY \"Notes_admin_insert\" ON \"Notes\" TO \"app_admin\" WITH CHECK (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_insert\" ON \"Notes\" IS 'gqlize:managed:e0e71cb098c0c282703585578d6b87b498191f407923d7f3ec783842c9ce235b';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_admin_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_admin_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))) WITH CHECK (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_update\" ON \"Notes\" IS 'gqlize:managed:8388c8e059804c0b836273608db888d804806a33319e0292b8bafca972e178f1';\n  ELSIF _existing.description = 'gqlize:managed:8388c8e059804c0b836273608db888d804806a33319e0292b8bafca972e178f1' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_admin_update', 'Notes';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_admin_update\" ON \"Notes\";\n    CREATE POLICY \"Notes_admin_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))) WITH CHECK (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_update\" ON \"Notes\" IS 'gqlize:managed:8388c8e059804c0b836273608db888d804806a33319e0292b8bafca972e178f1';\n  ELSE\n    ALTER POLICY \"Notes_admin_update\" ON \"Notes\" TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[]))) WITH CHECK (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_update\" ON \"Notes\" IS 'gqlize:managed:8388c8e059804c0b836273608db888d804806a33319e0292b8bafca972e178f1';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_admin_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_admin_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_delete\" ON \"Notes\" IS 'gqlize:managed:7abefd7ea93b05beb5dfb3f1dad20cc34d32688f1b66f215d7fa7125e8899a2e';\n  ELSIF _existing.description = 'gqlize:managed:7abefd7ea93b05beb5dfb3f1dad20cc34d32688f1b66f215d7fa7125e8899a2e' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_admin_delete', 'Notes';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_admin_delete\" ON \"Notes\";\n    CREATE POLICY \"Notes_admin_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_delete\" ON \"Notes\" IS 'gqlize:managed:7abefd7ea93b05beb5dfb3f1dad20cc34d32688f1b66f215d7fa7125e8899a2e';\n  ELSE\n    ALTER POLICY \"Notes_admin_delete\" ON \"Notes\" TO \"app_admin\" USING (\"Notes\".\"teamId\" = ANY((SELECT string_to_array(nullif(current_setting('app.team_ids', true), ''), ',')::integer[])));\n    COMMENT ON POLICY \"Notes_admin_delete\" ON \"Notes\" IS 'gqlize:managed:7abefd7ea93b05beb5dfb3f1dad20cc34d32688f1b66f215d7fa7125e8899a2e';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_odd_insert';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_odd_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_insert\" ON \"Notes\" IS 'gqlize:managed:eee26c5612663c87a8d9821ea08de45b84ec1d7b5b95cfa744402bc7c65d4a32';\n  ELSIF _existing.description = 'gqlize:managed:eee26c5612663c87a8d9821ea08de45b84ec1d7b5b95cfa744402bc7c65d4a32' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_odd_insert', 'Notes';\n  ELSIF _existing.polcmd <> 'a' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_odd_insert\" ON \"Notes\";\n    CREATE POLICY \"Notes_odd_insert\" ON \"app\".\"Notes\" AS PERMISSIVE FOR INSERT TO \"app_odd\" WITH CHECK (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_insert\" ON \"Notes\" IS 'gqlize:managed:eee26c5612663c87a8d9821ea08de45b84ec1d7b5b95cfa744402bc7c65d4a32';\n  ELSE\n    ALTER POLICY \"Notes_odd_insert\" ON \"Notes\" TO \"app_odd\" WITH CHECK (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_insert\" ON \"Notes\" IS 'gqlize:managed:eee26c5612663c87a8d9821ea08de45b84ec1d7b5b95cfa744402bc7c65d4a32';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_odd_update';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_odd_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE)) WITH CHECK (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_update\" ON \"Notes\" IS 'gqlize:managed:049d16cc310a09b6a90f9581f07c3788e47a70db06a5b78da5cd630826b4b095';\n  ELSIF _existing.description = 'gqlize:managed:049d16cc310a09b6a90f9581f07c3788e47a70db06a5b78da5cd630826b4b095' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_odd_update', 'Notes';\n  ELSIF _existing.polcmd <> 'w' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_odd_update\" ON \"Notes\";\n    CREATE POLICY \"Notes_odd_update\" ON \"app\".\"Notes\" AS PERMISSIVE FOR UPDATE TO \"app_odd\" USING (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE)) WITH CHECK (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_update\" ON \"Notes\" IS 'gqlize:managed:049d16cc310a09b6a90f9581f07c3788e47a70db06a5b78da5cd630826b4b095';\n  ELSE\n    ALTER POLICY \"Notes_odd_update\" ON \"Notes\" TO \"app_odd\" USING (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE)) WITH CHECK (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_update\" ON \"Notes\" IS 'gqlize:managed:049d16cc310a09b6a90f9581f07c3788e47a70db06a5b78da5cd630826b4b095';\n  END IF;\nEND $$;\n\nDO $$ DECLARE\n  _existing RECORD;\nBEGIN\n  SELECT p.polcmd, p.polpermissive, d.description\n    INTO _existing\n    FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass AND p.polname = 'Notes_odd_delete';\n  IF NOT FOUND THEN\n    CREATE POLICY \"Notes_odd_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_delete\" ON \"Notes\" IS 'gqlize:managed:c640ef99e58198e2f9541061e8c76120c9aa8622558f0f6dfc9edc99ac2397f5';\n  ELSIF _existing.description = 'gqlize:managed:c640ef99e58198e2f9541061e8c76120c9aa8622558f0f6dfc9edc99ac2397f5' THEN\n    NULL; -- unchanged\n  ELSIF _existing.description IS NULL OR NOT _existing.description LIKE 'gqlize:managed:%' THEN\n    RAISE EXCEPTION 'RLS policy % on table % exists but was not created by gqlize', 'Notes_odd_delete', 'Notes';\n  ELSIF _existing.polcmd <> 'd' OR _existing.polpermissive <> true THEN\n    DROP POLICY \"Notes_odd_delete\" ON \"Notes\";\n    CREATE POLICY \"Notes_odd_delete\" ON \"app\".\"Notes\" AS PERMISSIVE FOR DELETE TO \"app_odd\" USING (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_delete\" ON \"Notes\" IS 'gqlize:managed:c640ef99e58198e2f9541061e8c76120c9aa8622558f0f6dfc9edc99ac2397f5';\n  ELSE\n    ALTER POLICY \"Notes_odd_delete\" ON \"Notes\" TO \"app_odd\" USING (COALESCE(\"Notes\".\"groupId\" IN (SELECT * FROM \"app\".\"gqlize_rls_959bfe53fb4ed87b\"()), FALSE));\n    COMMENT ON POLICY \"Notes_odd_delete\" ON \"Notes\" IS 'gqlize:managed:c640ef99e58198e2f9541061e8c76120c9aa8622558f0f6dfc9edc99ac2397f5';\n  END IF;\nEND $$;\n\n-- Remove stale managed policies on Notes\nDO $$ DECLARE\n  _pol RECORD;\nBEGIN\n  FOR _pol IN\n    SELECT p.polname, d.description FROM pg_policy p\n    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass\n    WHERE p.polrelid = '\"Notes\"'::regclass\n  LOOP\n    IF _pol.description LIKE 'gqlize:managed:%'\n       AND _pol.polname NOT IN ('Notes_member_read', 'Notes_member_insert', 'Notes_member_update', 'Notes_member_delete', 'Notes_admin_read', 'Notes_admin_insert', 'Notes_admin_update', 'Notes_admin_delete', 'Notes_odd_insert', 'Notes_odd_update', 'Notes_odd_delete', 'Notes__gqlize_rls_marker') THEN\n      EXECUTE format('DROP POLICY %I ON \"Notes\"', _pol.polname);\n    END IF;\n  END LOOP;\nEND $$;\n\nDO $$ DECLARE\n  _f RECORD;\nBEGIN\n  FOR _f IN SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace\n    WHERE n.nspname = 'app' AND p.proname LIKE 'gqlize\\_rls\\_%' AND p.proname NOT IN ('gqlize_rls_6b7314e6f456aca1', 'gqlize_rls_59ee2298c208f76e', 'gqlize_rls_959bfe53fb4ed87b') LOOP\n    EXECUTE format('DROP FUNCTION %I.%I()', 'app', _f.proname);\n  END LOOP;\nEND $$;\n\nCOMMIT;"
+}

@@ -1,0 +1,174 @@
+{
+  "runtime": [
+    {
+      "name": "settings and role",
+      "begin": [
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.user_id",
+            "u1"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.group_ids",
+            "g1,g2"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.level",
+            "3"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.flag",
+            "true"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.off",
+            "false"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.ratio",
+            "1.5"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.mixed",
+            "1,a,2.5"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.empty",
+            ""
+          ]
+        },
+        {
+          "sql": "SET LOCAL ROLE \"app_member\""
+        }
+      ],
+      "softDelete": [
+        {
+          "sql": "SELECT set_config($1, 'on', true)",
+          "bind": [
+            "app.include_deleted"
+          ]
+        }
+      ],
+      "reset": [
+        {
+          "sql": "RESET ROLE"
+        },
+        {
+          "sql": "SELECT set_config($1, '', true)",
+          "bind": [
+            "app.user_id"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, '', true)",
+          "bind": [
+            "app.group_ids"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "no role",
+      "begin": [
+        {
+          "sql": "SELECT set_config($1, $2, true)",
+          "bind": [
+            "app.user_id",
+            "u1"
+          ]
+        }
+      ],
+      "softDelete": [],
+      "reset": [
+        {
+          "sql": "RESET ROLE"
+        },
+        {
+          "sql": "SELECT set_config($1, '', true)",
+          "bind": [
+            "app.user_id"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, '', true)",
+          "bind": [
+            "app.group_ids"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "role only",
+      "begin": [
+        {
+          "sql": "SET LOCAL ROLE \"_Role_9\""
+        }
+      ],
+      "reset": [
+        {
+          "sql": "RESET ROLE"
+        },
+        {
+          "sql": "SELECT set_config($1, '', true)",
+          "bind": [
+            "app.user_id"
+          ]
+        },
+        {
+          "sql": "SELECT set_config($1, '', true)",
+          "bind": [
+            "app.group_ids"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "bad setting name",
+      "error": "RLS setting name 'bad-name' is invalid. Names must match [a-z_][a-z0-9_.]*."
+    },
+    {
+      "name": "bad role",
+      "error": "RLS role name 'app.member' is invalid. Role names must match [a-z_][a-z0-9_]*."
+    },
+    {
+      "name": "quoted role",
+      "error": "RLS role name 'app\"x' is invalid. Role names must match [a-z_][a-z0-9_]*."
+    }
+  ],
+  "config": [
+    {
+      "ok": true
+    },
+    {
+      "error": "SequelizeAdapter rls.bypassRole: invalid role name 'app.system'. Role names must match [a-z_][a-z0-9_]*."
+    },
+    {
+      "error": "SequelizeAdapter rls.softDeleteFlag: invalid setting name 'app-flag'. Names must match [a-z_][a-z0-9_.]*."
+    },
+    {
+      "error": "SequelizeAdapter rls.bypassRole: invalid role name '9x'. Role names must match [a-z_][a-z0-9_]*."
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "manageRoles": false,
+  "adapter": { "bypassRole": "hop_owner" },
+  "definitions": [
+    {
+      "name": "Group",
+      "define": { "name": { "type": "STRING" }, "code": { "type": "STRING", "unique": true } },
+      "options": {
+        "timestamps": false, "tableName": "hop_groups",
+        "rls": { "enabled": true, "policies": { "read": { "for": "select", "to": "hop_member",
+          "using": { "memberships": { "some": { "userId": { "eq": { "__rlsSetting": true, "name": "app.user_id", "type": "integer" } } } } } } } }
+      },
+      "relationships": [ { "type": "hasMany", "model": "Membership", "name": "memberships", "options": { "foreignKey": "groupId" } } ]
+    },
+    {
+      "name": "Membership",
+      "define": { "name": { "type": "STRING" }, "userId": { "type": "INTEGER" }, "groupCode": { "type": "STRING" } },
+      "options": {
+        "timestamps": false, "tableName": "hop_memberships",
+        "rls": { "enabled": true, "policies": {
+          "read": { "for": "select", "to": "hop_member",
+            "using": { "group": { "is": { "memberships": { "some": { "userId": { "eq": { "__rlsSetting": true, "name": "app.user_id", "type": "integer" } } } } } } } },
+          "byCode": { "for": "select", "to": ["hop_member", "hop_auditor"],
+            "using": { "byCode": { "isNot": { "name": "closed" } } } },
+          "notMine": { "for": "delete", "to": "hop_auditor",
+            "using": { "group": { "isNot": { "memberships": { "every": { "userId": { "ne": { "__rlsSetting": true, "name": "app.user_id", "type": "integer" } } } } } } } },
+          "via": { "for": "update", "to": "hop_auditor",
+            "using": { "__via": { "path": ["group", "memberships"], "match": { "name": "x" } } } }
+        } }
+      },
+      "relationships": [
+        { "type": "belongsTo", "model": "Group", "name": "group", "options": { "foreignKey": "groupId" } },
+        { "type": "belongsTo", "model": "Group", "name": "byCode", "options": { "foreignKey": "groupCode", "targetKey": "code" } }
+      ]
+    },
+    {
+      "name": "Big",
+      "define": { "id": { "type": "BIGINT", "primaryKey": true, "autoIncrement": true }, "name": { "type": "STRING" } },
+      "options": {
+        "timestamps": false,
+        "rls": { "enabled": true, "force": false, "policies": { "self": { "to": "hop_member", "using": { "children": { "some": { "name": "x" } } } } } }
+      },
+      "relationships": [ { "type": "hasMany", "model": "Big", "name": "children", "options": { "foreignKey": "parentId" } } ]
+    }
+  ]
+}

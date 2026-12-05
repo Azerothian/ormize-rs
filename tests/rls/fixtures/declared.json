@@ -1,0 +1,603 @@
+{
+  "manageRoles": true,
+  "adapter": {
+    "softDeleteFlag": "app.include_deleted"
+  },
+  "definitions": [
+    {
+      "name": "User",
+      "define": {
+        "id": {
+          "type": "UUID",
+          "primaryKey": true
+        },
+        "name": {
+          "type": "STRING"
+        },
+        "tenantId": {
+          "type": "UUID"
+        }
+      },
+      "options": {
+        "rls": {
+          "enabled": true,
+          "force": false,
+          "policies": {
+            "self": {
+              "for": "select",
+              "to": "app_member",
+              "using": {
+                "id": {
+                  "eq": {
+                    "__rlsSetting": true,
+                    "name": "app.user_id",
+                    "type": "uuid"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "relationships": [
+        {
+          "type": "hasMany",
+          "model": "Task",
+          "name": "tasks",
+          "options": {
+            "foreignKey": "ownerId"
+          }
+        },
+        {
+          "type": "hasOne",
+          "model": "Profile",
+          "name": "profile",
+          "options": {
+            "foreignKey": "userId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Profile",
+      "define": {
+        "bio": {
+          "type": "TEXT"
+        }
+      },
+      "options": {
+        "timestamps": false
+      }
+    },
+    {
+      "name": "Project",
+      "define": {
+        "name": {
+          "type": "STRING"
+        },
+        "tenantId": {
+          "type": "UUID"
+        },
+        "archived": {
+          "type": "BOOLEAN"
+        }
+      },
+      "options": {
+        "rls": {
+          "enabled": true,
+          "policies": {
+            "someTask": {
+              "for": "select",
+              "to": [
+                "app_member",
+                "public"
+              ],
+              "using": {
+                "tasks": {
+                  "some": {
+                    "ownerId": {
+                      "eq": {
+                        "__rlsSetting": true,
+                        "name": "app.user_id",
+                        "type": "uuid"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "noneTask": {
+              "for": "delete",
+              "to": "app_member",
+              "using": {
+                "tasks": {
+                  "none": {
+                    "done": false
+                  }
+                }
+              }
+            },
+            "everyTask": {
+              "for": "update",
+              "to": "app_member",
+              "using": {
+                "tasks": {
+                  "every": {
+                    "done": true,
+                    "priority": {
+                      "gte": 2
+                    }
+                  }
+                }
+              }
+            },
+            "everyEmpty": {
+              "for": "select",
+              "to": "app_auditor",
+              "using": {
+                "tasks": {
+                  "every": {}
+                }
+              }
+            },
+            "someEmpty": {
+              "for": "select",
+              "to": "app_auditor",
+              "using": {
+                "tasks": {
+                  "some": {}
+                },
+                "archived": false
+              }
+            }
+          }
+        }
+      },
+      "relationships": [
+        {
+          "type": "hasMany",
+          "model": "Task",
+          "name": "tasks",
+          "options": {
+            "foreignKey": "projectId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Task",
+      "define": {
+        "title": {
+          "type": "STRING"
+        },
+        "done": {
+          "type": "BOOLEAN"
+        },
+        "priority": {
+          "type": "INTEGER"
+        },
+        "score": {
+          "type": "FLOAT"
+        },
+        "tenantId": {
+          "type": "UUID"
+        },
+        "label": {
+          "type": "STRING"
+        }
+      },
+      "options": {
+        "paranoid": true,
+        "rls": {
+          "enabled": true,
+          "policies": {
+            "own": {
+              "for": "all",
+              "to": "app_member",
+              "using": {
+                "ownerId": {
+                  "eq": {
+                    "__rlsSetting": true,
+                    "name": "app.user_id",
+                    "type": "uuid"
+                  }
+                }
+              }
+            },
+            "audit": {
+              "for": "select",
+              "to": [
+                "app_auditor",
+                "PUBLIC"
+              ],
+              "using": {
+                "__sqlFragment": true,
+                "text": "true"
+              }
+            },
+            "tenant": {
+              "as": "restrictive",
+              "for": "all",
+              "to": "app_member",
+              "using": {
+                "tenantId": {
+                  "__rlsSetting": true,
+                  "name": "app.tenant_id",
+                  "type": "uuid"
+                }
+              },
+              "withCheck": {
+                "tenantId": {
+                  "eq": {
+                    "__rlsSetting": true,
+                    "name": "app.tenant_id",
+                    "type": "uuid"
+                  }
+                },
+                "done": false
+              }
+            },
+            "ops": {
+              "for": "select",
+              "to": "app_ops",
+              "using": {
+                "priority": {
+                  "in": [
+                    1,
+                    2,
+                    3
+                  ],
+                  "notIn": {
+                    "__rlsSetting": true,
+                    "name": "app.blocked",
+                    "type": "integer[]"
+                  }
+                },
+                "label": {
+                  "ne": "it's",
+                  "like": "a%",
+                  "iLike": "%B",
+                  "in": "x",
+                  "notIn": [
+                    "p",
+                    "q"
+                  ]
+                },
+                "score": {
+                  "gt": 1.5,
+                  "lt": 10,
+                  "lte": 9.25,
+                  "between": [
+                    0,
+                    100
+                  ]
+                },
+                "title": {
+                  "isNot": null,
+                  "is": null
+                },
+                "tenantId": {
+                  "eq": {
+                    "__rlsSetting": true,
+                    "name": "app.tenant_ids",
+                    "type": "uuid[]"
+                  }
+                },
+                "done": true,
+                "id": null,
+                "OR": [
+                  {
+                    "priority": 1
+                  },
+                  {
+                    "AND": [
+                      {
+                        "priority": 2
+                      },
+                      {
+                        "done": false
+                      }
+                    ]
+                  }
+                ],
+                "Not": {
+                  "label": "hidden"
+                }
+              }
+            },
+            "softdelete": {
+              "for": "select",
+              "to": "app_member",
+              "using": {
+                "ownerId": {
+                  "eq": {
+                    "__rlsSetting": true,
+                    "name": "app.user_id",
+                    "type": "uuid"
+                  }
+                },
+                "or": [
+                  {
+                    "deletedAt": {
+                      "is": null
+                    }
+                  },
+                  {
+                    "__sqlFragment": true,
+                    "text": "current_setting('app.include_deleted', true) = 'on'"
+                  }
+                ]
+              }
+            },
+            "softdeleteSetting": {
+              "for": "select",
+              "to": "app_viewer",
+              "using": {
+                "or": [
+                  {
+                    "deletedAt": {
+                      "is": null
+                    }
+                  },
+                  {
+                    "__rlsSetting": true,
+                    "name": "app.include_deleted",
+                    "type": "text"
+                  }
+                ]
+              }
+            },
+            "insertOnly": {
+              "for": "insert",
+              "to": "app_member",
+              "using": {
+                "ownerId": {
+                  "eq": {
+                    "__rlsSetting": true,
+                    "name": "app.user_id",
+                    "type": "uuid"
+                  }
+                }
+              }
+            },
+            "deleteOnly": {
+              "for": "delete",
+              "using": {
+                "done": true
+              },
+              "withCheck": {
+                "done": false
+              }
+            },
+            "updateCheck": {
+              "for": "update",
+              "to": "app_member",
+              "withCheck": {
+                "done": false
+              }
+            },
+            "owner": {
+              "for": "select",
+              "to": "app_member",
+              "using": {
+                "owner": {
+                  "is": {
+                    "tenantId": {
+                      "eq": {
+                        "__rlsSetting": true,
+                        "name": "app.tenant_id",
+                        "type": "uuid"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "notOwner": {
+              "for": "select",
+              "to": "app_member",
+              "using": {
+                "owner": {
+                  "isNot": {
+                    "name": "root"
+                  }
+                },
+                "project": {
+                  "is": {}
+                }
+              }
+            },
+            "empty": {
+              "for": "select",
+              "to": "app_member",
+              "using": {}
+            },
+            "deep": {
+              "for": "select",
+              "to": "app_member",
+              "using": {
+                "project": {
+                  "is": {
+                    "tasks": {
+                      "some": {
+                        "owner": {
+                          "is": {
+                            "profile": {
+                              "is": {
+                                "bio": {
+                                  "like": "%admin%"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "comments": {
+              "for": "select",
+              "to": "app_member",
+              "using": {
+                "comments": {
+                  "some": {
+                    "authorId": {
+                      "eq": {
+                        "__rlsSetting": true,
+                        "name": "app.profile_id",
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "commentsNone": {
+              "for": "update",
+              "to": "app_member",
+              "using": {
+                "comments": {
+                  "none": {}
+                }
+              },
+              "withCheck": {
+                "comments": {
+                  "none": {
+                    "flagged": true
+                  }
+                }
+              }
+            },
+            "commentsEvery": {
+              "for": "all",
+              "to": "app_member",
+              "using": {
+                "comments": {
+                  "every": {
+                    "flagged": false
+                  }
+                }
+              }
+            },
+            "commentsDeep": {
+              "for": "select",
+              "to": "app_member",
+              "using": {
+                "or": [
+                  {
+                    "comments": {
+                      "some": {
+                        "author": {
+                          "is": {
+                            "bio": {
+                              "iLike": "%mod%"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "comments": {
+                      "every": {
+                        "author": {
+                          "isNot": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "relationships": [
+        {
+          "type": "belongsTo",
+          "model": "User",
+          "name": "owner",
+          "options": {
+            "foreignKey": "ownerId"
+          }
+        },
+        {
+          "type": "belongsTo",
+          "model": "Project",
+          "name": "project",
+          "options": {
+            "foreignKey": "projectId"
+          }
+        },
+        {
+          "type": "hasMany",
+          "model": "Comment",
+          "name": "comments",
+          "options": {
+            "foreignKey": "taskId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Comment",
+      "define": {
+        "body": {
+          "type": "TEXT"
+        },
+        "flagged": {
+          "type": "BOOLEAN"
+        }
+      },
+      "options": {
+        "timestamps": false
+      },
+      "relationships": [
+        {
+          "type": "belongsTo",
+          "model": "Profile",
+          "name": "author",
+          "options": {
+            "foreignKey": "authorId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Note",
+      "define": {
+        "body": {
+          "type": "TEXT"
+        }
+      },
+      "options": {
+        "rls": {
+          "enabled": false,
+          "policies": {
+            "x": {
+              "using": {
+                "body": "y"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Empty",
+      "define": {
+        "body": {
+          "type": "TEXT"
+        }
+      },
+      "options": {
+        "tableName": "empty_things",
+        "rls": {
+          "enabled": true
+        }
+      }
+    }
+  ]
+}

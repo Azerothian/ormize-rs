@@ -1,0 +1,393 @@
+{
+  "compile": {
+    "dbRolePrefix": "",
+    "settings": {
+      "id": "app.user_id"
+    },
+    "rules": {
+      "member": {
+        "scope": {
+          "Task": {
+            "read": {
+              "own": "ownerId"
+            },
+            "write": {
+              "own": {
+                "field": "ownerId",
+                "from": "accountId"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "apply": true,
+  "definitions": [
+    {
+      "name": "User",
+      "define": {
+        "name": {
+          "type": "STRING"
+        }
+      },
+      "options": {
+        "timestamps": false
+      },
+      "relationships": [
+        {
+          "type": "hasMany",
+          "model": "Task",
+          "name": "tasks",
+          "options": {
+            "foreignKey": "ownerId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Task",
+      "define": {
+        "title": {
+          "type": "STRING"
+        },
+        "n": {
+          "type": "FLOAT"
+        }
+      },
+      "options": {
+        "timestamps": false,
+        "rls": {
+          "enabled": true,
+          "policies": {
+            "ok": {
+              "using": {
+                "title": "a"
+              }
+            },
+            "bad": {
+              "for": "select",
+              "using": {
+                "title": {
+                  "regexp": "^a"
+                }
+              }
+            }
+          }
+        }
+      },
+      "relationships": [
+        {
+          "type": "belongsTo",
+          "model": "User",
+          "name": "owner",
+          "options": {
+            "foreignKey": "ownerId"
+          }
+        }
+      ]
+    }
+  ],
+  "expressions": [
+    {
+      "name": "unsupported operator",
+      "model": "Task",
+      "expr": {
+        "title": {
+          "startsWith": "a"
+        }
+      }
+    },
+    {
+      "name": "array as operator object",
+      "model": "Task",
+      "expr": {
+        "title": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "name": "fragment as operator object",
+      "model": "Task",
+      "expr": {
+        "title": {
+          "__sqlFragment": true,
+          "text": "x"
+        }
+      }
+    },
+    {
+      "name": "some on belongsTo",
+      "model": "Task",
+      "expr": {
+        "owner": {
+          "some": {
+            "name": "a"
+          }
+        }
+      }
+    },
+    {
+      "name": "is on hasMany",
+      "model": "User",
+      "expr": {
+        "tasks": {
+          "is": {
+            "title": "a"
+          }
+        }
+      }
+    },
+    {
+      "name": "every on belongsTo",
+      "model": "Task",
+      "expr": {
+        "owner": {
+          "every": {}
+        }
+      }
+    },
+    {
+      "name": "via unknown relationship",
+      "model": "Task",
+      "expr": {
+        "__via": {
+          "path": [
+            "owner",
+            "nope"
+          ],
+          "match": {}
+        }
+      }
+    },
+    {
+      "name": "quantifier on unknown relationship",
+      "model": "Task",
+      "expr": {
+        "nope": {
+          "some": {}
+        }
+      }
+    },
+    {
+      "name": "unknown field",
+      "model": "Task",
+      "expr": {
+        "nofield": 1
+      }
+    },
+    {
+      "name": "unknown model",
+      "model": "Ghost",
+      "expr": {
+        "a": 1
+      }
+    },
+    {
+      "name": "is null on relationship",
+      "model": "Task",
+      "expr": {
+        "owner": {
+          "is": null
+        }
+      }
+    },
+    {
+      "name": "through scope ignored",
+      "model": "Task",
+      "expr": {
+        "owner": {
+          "is": {
+            "name": "a"
+          },
+          "__throughScope": {
+            "x": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "top level fragment",
+      "model": "Task",
+      "expr": {
+        "__sqlFragment": true,
+        "text": "x = 1"
+      }
+    },
+    {
+      "name": "strings",
+      "model": "Task",
+      "expr": {
+        "title": {
+          "eq": "a\\b 'c' \"d\""
+        }
+      }
+    },
+    {
+      "name": "numbers",
+      "model": "Task",
+      "expr": {
+        "n": {
+          "eq": 1.0,
+          "ne": -0.5,
+          "gt": 0.1,
+          "lt": 1e+21,
+          "gte": 123456789012,
+          "lte": 1e-07
+        }
+      }
+    },
+    {
+      "name": "between settings",
+      "model": "Task",
+      "expr": {
+        "n": {
+          "between": [
+            {
+              "__rlsSetting": true,
+              "name": "app.lo",
+              "type": "integer"
+            },
+            5
+          ]
+        }
+      }
+    },
+    {
+      "name": "is with value",
+      "model": "Task",
+      "expr": {
+        "title": {
+          "is": true,
+          "isNot": "x"
+        }
+      }
+    },
+    {
+      "name": "in setting scalar",
+      "model": "Task",
+      "expr": {
+        "ownerId": {
+          "in": {
+            "__rlsSetting": true,
+            "name": "app.ids",
+            "type": "integer[]"
+          },
+          "notIn": 5
+        }
+      }
+    },
+    {
+      "name": "empty in list",
+      "model": "Task",
+      "expr": {
+        "ownerId": {
+          "in": []
+        }
+      }
+    },
+    {
+      "name": "empty logical",
+      "model": "Task",
+      "expr": {
+        "and": [],
+        "or": [
+          {}
+        ],
+        "not": {}
+      }
+    },
+    {
+      "name": "logical single object",
+      "model": "Task",
+      "expr": {
+        "or": {
+          "title": "a"
+        }
+      }
+    },
+    {
+      "name": "via empty match",
+      "model": "User",
+      "expr": {
+        "__via": {
+          "path": [
+            "tasks",
+            "owner"
+          ],
+          "match": {}
+        },
+        "name": "z"
+      }
+    },
+    {
+      "name": "via key replaced in place",
+      "model": "User",
+      "expr": {
+        "tasks": {
+          "some": {
+            "n": 1
+          }
+        },
+        "__via": {
+          "path": [
+            "tasks"
+          ],
+          "match": {
+            "n": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "nested via in quantifier",
+      "model": "Task",
+      "expr": {
+        "owner": {
+          "is": {
+            "__via": {
+              "path": [
+                "tasks"
+              ],
+              "match": {
+                "title": "t"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "settings": [
+    {
+      "name": "app.user_id",
+      "type": "UUID"
+    },
+    {
+      "name": "_x.y_z9",
+      "type": " Uuid [] "
+    },
+    {
+      "name": "App.Mixed",
+      "type": "INT"
+    },
+    {
+      "name": "1abc",
+      "type": "uuid"
+    },
+    {
+      "name": "app-x",
+      "type": "uuid"
+    },
+    {
+      "name": "app.x",
+      "type": "jsonb"
+    },
+    {
+      "name": "app.x",
+      "type": "boolean[]"
+    }
+  ]
+}

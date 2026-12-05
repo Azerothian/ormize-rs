@@ -1,0 +1,166 @@
+{
+  "compiled": {
+    "error": "compileRlsPolicies: principal key 'accountId' has no entry in 'settings'. Provide settings.accountId = \"app.accountId\" or similar."
+  },
+  "policies": {
+    "error": "RLS policy on 'Task': unsupported operator 'regexp' cannot be compiled to a Postgres policy. Supported operators: eq, ne, gt, gte, lt, lte, in, notIn, is, isNot, like, iLike, between."
+  },
+  "sql": {
+    "error": "RLS policy on 'Task': unsupported operator 'regexp' cannot be compiled to a Postgres policy. Supported operators: eq, ne, gt, gte, lt, lte, in, notIn, is, isNot, like, iLike, between."
+  },
+  "expressions": [
+    {
+      "name": "unsupported operator",
+      "error": "RLS policy on 'Task': unsupported operator 'startsWith' cannot be compiled to a Postgres policy. Supported operators: eq, ne, gt, gte, lt, lte, in, notIn, is, isNot, like, iLike, between."
+    },
+    {
+      "name": "array as operator object",
+      "error": "RLS policy on 'Task': unsupported operator '0' cannot be compiled to a Postgres policy. Supported operators: eq, ne, gt, gte, lt, lte, in, notIn, is, isNot, like, iLike, between."
+    },
+    {
+      "name": "fragment as operator object",
+      "error": "RLS policy on 'Task': unsupported operator '__sqlFragment' cannot be compiled to a Postgres policy. Supported operators: eq, ne, gt, gte, lt, lte, in, notIn, is, isNot, like, iLike, between."
+    },
+    {
+      "name": "some on belongsTo",
+      "error": "RLS policy: quantifier 'some' is not valid for belongsTo relationship 'owner'."
+    },
+    {
+      "name": "is on hasMany",
+      "error": "RLS policy: quantifier 'is' is not valid for hasMany relationship 'tasks'."
+    },
+    {
+      "name": "every on belongsTo",
+      "error": "RLS policy: quantifier 'every' is not valid for belongsTo relationship 'owner'."
+    },
+    {
+      "name": "via unknown relationship",
+      "error": "via path: relationship 'nope' does not exist on model 'User'."
+    },
+    {
+      "name": "quantifier on unknown relationship",
+      "error": "RLS policy on 'Task': unsupported operator 'some' cannot be compiled to a Postgres policy. Supported operators: eq, ne, gt, gte, lt, lte, in, notIn, is, isNot, like, iLike, between."
+    },
+    {
+      "name": "unknown field",
+      "sql": "\"Tasks\".\"nofield\" = 1"
+    },
+    {
+      "name": "unknown model",
+      "sql": "\"Ghost\".\"a\" = 1"
+    },
+    {
+      "name": "is null on relationship",
+      "sql": "\"Tasks\".\"owner\" IS NULL"
+    },
+    {
+      "name": "through scope ignored",
+      "sql": "EXISTS (SELECT 1 FROM \"Users\" AS \"_rls0\" WHERE \"_rls0\".\"id\" = \"Tasks\".\"ownerId\" AND \"_rls0\".\"name\" = 'a')"
+    },
+    {
+      "name": "top level fragment",
+      "sql": "x = 1"
+    },
+    {
+      "name": "strings",
+      "sql": "\"Tasks\".\"title\" = 'a\\b ''c'' \"d\"'"
+    },
+    {
+      "name": "numbers",
+      "sql": "\"Tasks\".\"n\" = 1 AND \"Tasks\".\"n\" <> -0.5 AND \"Tasks\".\"n\" > 0.1 AND \"Tasks\".\"n\" < 1e+21 AND \"Tasks\".\"n\" >= 123456789012 AND \"Tasks\".\"n\" <= 1e-7"
+    },
+    {
+      "name": "between settings",
+      "sql": "\"Tasks\".\"n\" BETWEEN (SELECT nullif(current_setting('app.lo', true), '')::integer) AND 5"
+    },
+    {
+      "name": "is with value",
+      "sql": "\"Tasks\".\"title\" IS TRUE AND \"Tasks\".\"title\" IS NOT 'x'"
+    },
+    {
+      "name": "in setting scalar",
+      "sql": "\"Tasks\".\"ownerId\" = ANY((SELECT string_to_array(nullif(current_setting('app.ids', true), ''), ',')::integer[])) AND \"Tasks\".\"ownerId\" NOT = ANY(5)"
+    },
+    {
+      "name": "empty in list",
+      "sql": "\"Tasks\".\"ownerId\" IN ()"
+    },
+    {
+      "name": "empty logical",
+      "sql": "() AND (TRUE) AND NOT (TRUE)"
+    },
+    {
+      "name": "logical single object",
+      "sql": "(\"Tasks\".\"title\" = 'a')"
+    },
+    {
+      "name": "via empty match",
+      "sql": "COALESCE(\"Users\".\"id\" IN (SELECT * FROM \"public\".\"gqlize_rls_1c9b2524f2451504\"()), FALSE) AND \"Users\".\"name\" = 'z'"
+    },
+    {
+      "name": "via key replaced in place",
+      "sql": "COALESCE(\"Users\".\"id\" IN (SELECT * FROM \"public\".\"gqlize_rls_bddf896b66d9941a\"()), FALSE)"
+    },
+    {
+      "name": "nested via in quantifier",
+      "sql": "COALESCE(\"Tasks\".\"ownerId\" IN (SELECT * FROM \"public\".\"gqlize_rls_e698b6343fba1db1\"()), FALSE)"
+    }
+  ],
+  "settings": [
+    {
+      "name": "app.user_id",
+      "type": "UUID",
+      "result": {
+        "__rlsSetting": true,
+        "name": "app.user_id",
+        "type": "uuid"
+      }
+    },
+    {
+      "name": "_x.y_z9",
+      "type": " Uuid [] ",
+      "result": {
+        "__rlsSetting": true,
+        "name": "_x.y_z9",
+        "type": "uuid[]"
+      }
+    },
+    {
+      "name": "App.Mixed",
+      "type": "INT",
+      "result": {
+        "__rlsSetting": true,
+        "name": "App.Mixed",
+        "type": "int"
+      }
+    },
+    {
+      "name": "1abc",
+      "type": "uuid",
+      "result": {
+        "error": "rls.setting: invalid setting name '1abc'. Names must match [a-z_][a-z0-9_.]* (e.g. 'app.user_id')."
+      }
+    },
+    {
+      "name": "app-x",
+      "type": "uuid",
+      "result": {
+        "error": "rls.setting: invalid setting name 'app-x'. Names must match [a-z_][a-z0-9_.]* (e.g. 'app.user_id')."
+      }
+    },
+    {
+      "name": "app.x",
+      "type": "jsonb",
+      "result": {
+        "error": "rls.setting: unsupported type 'jsonb'. Allowed types: text, uuid, integer, int, bigint, boolean, text[], uuid[], integer[], int[], bigint[]."
+      }
+    },
+    {
+      "name": "app.x",
+      "type": "boolean[]",
+      "result": {
+        "error": "rls.setting: unsupported type 'boolean[]'. Allowed types: text, uuid, integer, int, bigint, boolean, text[], uuid[], integer[], int[], bigint[]."
+      }
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "adapter": {
+    "softDeleteFlag": "app.include_deleted"
+  },
+  "emptyContextSettings": {
+    "app.user_id": "",
+    "app.group_ids": ""
+  },
+  "runtime": [
+    {
+      "name": "settings and role",
+      "role": "app_member",
+      "softDelete": true,
+      "settings": {
+        "app.user_id": "u1",
+        "app.group_ids": [
+          "g1",
+          "g2"
+        ],
+        "app.level": 3,
+        "app.flag": true,
+        "app.off": false,
+        "app.ratio": 1.5,
+        "app.mixed": [
+          1,
+          "a",
+          2.5
+        ],
+        "app.empty": []
+      }
+    },
+    {
+      "name": "no role",
+      "softDelete": true,
+      "settings": {
+        "app.user_id": "u1"
+      }
+    },
+    {
+      "name": "role only",
+      "role": "_Role_9",
+      "settings": {}
+    },
+    {
+      "name": "bad setting name",
+      "role": "app_member",
+      "settings": {
+        "app.ok": "1",
+        "bad-name": "x"
+      }
+    },
+    {
+      "name": "bad role",
+      "role": "app.member",
+      "settings": {
+        "app.user_id": "u1"
+      }
+    },
+    {
+      "name": "quoted role",
+      "role": "app\"x",
+      "settings": {}
+    }
+  ],
+  "config": [
+    {
+      "bypassRole": "app_system",
+      "softDeleteFlag": "app.include_deleted"
+    },
+    {
+      "bypassRole": "app.system"
+    },
+    {
+      "softDeleteFlag": "app-flag"
+    },
+    {
+      "bypassRole": "9x"
+    }
+  ]
+}

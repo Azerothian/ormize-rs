@@ -1,0 +1,84 @@
+{
+  "manageRoles": true,
+  "adapter": { "bypassRole": "app_system", "schema": "app" },
+  "compile": {
+    "dbRolePrefix": "app_",
+    "settings": { "id": "app.user_id", "tenantId": "app.tenant_id", "orgId": "app.org_id", "groupIds": "app.group_ids", "teamIds": "app.team_ids" },
+    "settingTypes": { "id": "integer", "tenantId": "uuid", "teamIds": "integer[]" },
+    "rules": {
+      "member": {
+        "model": "allow",
+        "scope": {
+          "Doc": {
+            "read": { "any": [ { "own": "ownerId" }, { "via": "group.memberships", "match": { "userId": "$principal.id", "role": "manager" } } ] },
+            "write": { "own": "ownerId" },
+            "delete": "deny"
+          },
+          "Group": { "via": "memberships", "match": { "userId": "$principal.id" } },
+          "Membership": {
+            "read": { "tenant": "tenantId" },
+            "create": { "all": [ { "tenant": { "field": "tenantId", "from": "orgId" } }, { "not": { "own": "userId" } } ] },
+            "update": "none"
+          },
+          "Tag": "allow",
+          "Secret": "deny",
+          "Note": { "group": "groupId" }
+        }
+      },
+      "admin": {
+        "scope": {
+          "Doc": "none",
+          "Group": { "read": "allow", "write": { "all": [] } },
+          "Note": { "group": { "field": "teamId", "from": "teamIds" } },
+          "Membership": { "via": "user", "match": { "name": "root", "active": true, "level": 3, "deletedAt": null } }
+        }
+      },
+      "banned": "deny",
+      "anon": { "model": "allow" },
+      "blanket": { "scope": "allow" },
+      "odd": {
+        "scope": {
+          "Doc": { "any": [ "deny" ] },
+          "Group": { "not": "deny" },
+          "Tag": { "all": [ { "own": "ownerId" } ] },
+          "Membership": { "read": { "not": { "group": "groupId" } }, "delete": { "any": [ { "own": { "field": "userId" } }, "allow" ] } },
+          "Secret": { "update": "deny", "create": { "tenant": "tenantId" } },
+          "Note": { "write": { "via": "group.memberships.user", "match": { "id": "$principal.id" } } }
+        }
+      }
+    }
+  },
+  "apply": true,
+  "definitions": [
+    { "name": "User", "define": { "name": { "type": "STRING" }, "active": { "type": "BOOLEAN" }, "level": { "type": "INTEGER" } }, "options": { "paranoid": true } },
+    {
+      "name": "Group",
+      "define": { "name": { "type": "STRING" }, "tenantId": { "type": "UUID" } },
+      "options": { "timestamps": false },
+      "relationships": [ { "type": "hasMany", "model": "Membership", "name": "memberships", "options": { "foreignKey": "groupId" } } ]
+    },
+    {
+      "name": "Membership",
+      "define": { "role": { "type": "STRING" }, "tenantId": { "type": "UUID" } },
+      "options": { "timestamps": false, "rls": { "policies": { "ownRows": { "for": "select", "to": "app_member", "using": { "userId": { "eq": { "__rlsSetting": true, "name": "app.user_id", "type": "integer" } } } } } } },
+      "relationships": [
+        { "type": "belongsTo", "model": "Group", "name": "group", "options": { "foreignKey": "groupId" } },
+        { "type": "belongsTo", "model": "User", "name": "user", "options": { "foreignKey": "userId" } }
+      ]
+    },
+    {
+      "name": "Doc",
+      "define": { "title": { "type": "STRING" }, "ownerId": { "type": "INTEGER" } },
+      "options": { "paranoid": true },
+      "relationships": [ { "type": "belongsTo", "model": "Group", "name": "group", "options": { "foreignKey": "groupId" } } ]
+    },
+    { "name": "Tag", "define": { "name": { "type": "STRING" }, "ownerId": { "type": "INTEGER" } }, "options": { "timestamps": false } },
+    { "name": "Secret", "define": { "value": { "type": "STRING" }, "tenantId": { "type": "UUID" } }, "options": { "timestamps": false } },
+    {
+      "name": "Note",
+      "define": { "body": { "type": "TEXT" }, "teamId": { "type": "INTEGER" } },
+      "options": { "timestamps": false },
+      "relationships": [ { "type": "belongsTo", "model": "Group", "name": "group", "options": { "foreignKey": "groupId" } } ]
+    }
+  ]
+}

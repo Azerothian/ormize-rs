@@ -1,0 +1,534 @@
+//! Portable `where` trees → a SeaORM `Condition` over column names, with
+//! the Sequelize adapter's operator semantics (`docs/gqlize-spec/filters.md`
+//! in gqlize-rs). Ids in the tree are raw keys: a projection (gqlize)
+//! decodes its global ids before handing the tree over.
+
+use std::cell::Cell;
+
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query, SimpleExpr};
+use sea_orm::{Condition, DbBackend};
+use serde_json::{Map, Value};
+
+use crate::definition::RelationshipKind;
+use crate::entity::col;
+use crate::model::{Model, Registry};
+use crate::OrmError as Error;
+
+/// Filter context: the database the condition runs on, and the registry
+/// relationship quantifiers resolve against.
+pub struct FilterCtx<'a> {
+    pub backend: DbBackend,
+    /// Needed for relationship quantifiers (scope filters only).
+    pub registry: Option<&'a Registry>,
+    /// Subquery alias counter (`_q0`, `_q1`, ...).
+    pub aliases: Cell<usize>,
+}
+
+impl<'a> FilterCtx<'a> {
+    pub fn new(backend: DbBackend, registry: Option<&'a Registry>) -> Self {
+        FilterCtx {
+            backend,
+            registry,
+            aliases: Cell::new(0),
+        }
+    }
+}
+
+/// The quantifiers a scope filter may use on a relationship (utilize
+/// `parseQuantifier`): `some` / `none` / `every` on a collection, `is` /
+/// `isNot` on a single relationship.
+const QUANTIFIERS: &[&str] = &["some", "none", "every", "is", "isNot"];
+
+/// `{some: {...}}` → `("some", inner)`.
+pub fn parse_quantifier(v: &Value) -> Option<(&str, &Map<String, Value>)> {
+    let o = v.as_object()?;
+    if o.len() != 1 {
+        return None;
+    }
+    let (k, inner) = o.iter().next()?;
+    if !QUANTIFIERS.contains(&k.as_str()) {
+        return None;
+    }
+    static EMPTY: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    Some((
+        k.as_str(),
+        inner
+            .as_object()
+            .unwrap_or_else(|| EMPTY.get_or_init(Map::new)),
+    ))
+}
+
+/// Build the condition for `where` on `model`. `None`/`{}` is "everything".
+pub fn condition(
+    cx: &FilterCtx,
+    model: &Model,
+    where_: Option<&Value>,
+) -> Result<Condition, Error> {
+    match where_ {
+        None | Some(Value::Null) => Ok(Condition::all()),
+        Some(Value::Object(o)) => object(cx, model, o, &model.table),
+        Some(other) => Err(Error::msg(format!("bad where: {other}"))),
+    }
+}
+
+/// A relationship quantifier as a correlated subquery (the sequelize
+/// adapter's `compileQuantifier`): `EXISTS` for `some` / `is`, `NOT EXISTS`
+/// for `none` / `isNot`, and `NOT EXISTS (... AND NOT COALESCE(inner, FALSE))`
+/// for `every`.
+fn quantifier(
+    cx: &FilterCtx,
+    model: &Model,
+    rel: &str,
+    q: &str,
+    inner: &Map<String, Value>,
+    parent_ref: &str,
+) -> Result<Condition, Error> {
+    let registry = cx
+        .registry
+        .ok_or_else(|| Error::msg("relationship quantifiers need the registry"))?;
+    let assoc = &model.associations[rel];
+    let many = assoc.kind.is_collection();
+    let valid = if many {
+        matches!(q, "some" | "none" | "every")
+    } else {
+        matches!(q, "is" | "isNot")
+    };
+    if !valid {
+        return Err(Error::msg(format!(
+            "Quantifier '{q}' is not valid for {} relationship '{rel}'. Use one of: {}.",
+            assoc.kind.as_str(),
+            if many {
+                "some, none, every"
+            } else {
+                "is, isNot"
+            }
+        )));
+    }
+    let target = registry
+        .model(&assoc.target)
+        .ok_or_else(|| Error::msg(format!("unknown model {}", assoc.target)))?;
+    if q == "every" && inner.is_empty() {
+        return Ok(Condition::all());
+    }
+    let n = cx.aliases.get();
+    cx.aliases.set(n + 1);
+    let alias = format!("_q{n}");
+    let col_of = |m: &Model, f: &str| {
+        m.field(f)
+            .map(|x| x.column.clone())
+            .unwrap_or_else(|| f.to_string())
+    };
+    if assoc.is_btm() {
+        // EXISTS (SELECT 1 FROM target _q WHERE _q.key IN (SELECT other FROM
+        // join WHERE fk = parent.key) AND inner)
+        let (table, fk, other) = assoc
+            .join_columns(registry)
+            .ok_or_else(|| Error::msg(format!("`{}.{rel}` has no join table", model.name)))?;
+        let tk = assoc
+            .target_key
+            .clone()
+            .unwrap_or_else(|| target.primary_key.clone());
+        let tcol = col_of(target, &tk);
+        let pcol = col_of(model, &assoc.source_key);
+        let join_alias = format!("{alias}j");
+        let link = Query::select()
+            .column((Alias::new(&join_alias), Alias::new(&other)))
+            .from_as(Alias::new(&table), Alias::new(&join_alias))
+            .and_where(
+                Expr::col((Alias::new(&join_alias), Alias::new(&fk)))
+                    .equals((Alias::new(parent_ref), Alias::new(&pcol))),
+            )
+            .to_owned();
+        let mut sub = Query::select();
+        sub.expr(Expr::val(1))
+            .from_as(Alias::new(&target.table), Alias::new(&alias))
+            .and_where(Expr::col((Alias::new(&alias), Alias::new(&tcol))).in_subquery(link));
+        if !inner.is_empty() {
+            let c = object(cx, target, inner, &alias)?;
+            if q == "every" {
+                let cond: SimpleExpr = c.into();
+                sub.and_where(
+                    Expr::expr(custom(cx.backend, "COALESCE(($1), FALSE)", [cond])).not(),
+                );
+            } else {
+                sub.cond_where(c);
+            }
+        }
+        let exists = Expr::exists(sub.to_owned());
+        return Ok(match q {
+            "some" => Condition::all().add(exists),
+            _ => Condition::all().add(exists).not(),
+        });
+    }
+    let (parent_col, target_col) = if assoc.kind == RelationshipKind::BelongsTo {
+        (
+            col_of(model, &assoc.foreign_key),
+            col_of(target, &assoc.source_key),
+        )
+    } else {
+        (
+            col_of(model, &assoc.source_key),
+            col_of(target, &assoc.foreign_key),
+        )
+    };
+    let mut sub = Query::select();
+    sub.expr(Expr::val(1))
+        .from_as(Alias::new(&target.table), Alias::new(&alias))
+        .cond_where(
+            Expr::col((Alias::new(&alias), Alias::new(&target_col)))
+                .equals((Alias::new(parent_ref), Alias::new(&parent_col))),
+        );
+    if !inner.is_empty() {
+        let c = object(cx, target, inner, &alias)?;
+        if q == "every" {
+            let cond: SimpleExpr = c.into();
+            sub.and_where(Expr::expr(custom(cx.backend, "COALESCE(($1), FALSE)", [cond])).not());
+        } else {
+            sub.cond_where(c);
+        }
+    }
+    let exists = Expr::exists(sub.to_owned());
+    Ok(match q {
+        "some" | "is" => Condition::all().add(exists),
+        _ => Condition::all().add(exists).not(),
+    })
+}
+
+fn object(
+    cx: &FilterCtx,
+    model: &Model,
+    o: &Map<String, Value>,
+    parent_ref: &str,
+) -> Result<Condition, Error> {
+    let mut all = Condition::all();
+    for (key, v) in o {
+        if model.field(key).is_none() {
+            // a custom operator: its value → a `where` ANDed in its place
+            // an exposed method's `where: "column"`: its value filters the column
+            let declared = model
+                .definition
+                .expose
+                .instance_methods
+                .query
+                .get(key)
+                .and_then(|d| d.where_.as_ref());
+            if let Some(Value::String(column)) = declared {
+                let mut o = Map::new();
+                o.insert(column.clone(), v.clone());
+                all = all.add(object(cx, model, &o, parent_ref)?);
+                continue;
+            }
+            if let Some(op) = model.methods.where_operators.get(key) {
+                let replacement = op(v)?;
+                if let Value::Object(r) = &replacement {
+                    all = all.add(object(cx, model, r, parent_ref)?);
+                }
+                continue;
+            }
+            if key == "not" {
+                if let Value::Object(inner) = v {
+                    all = all.add(object(cx, model, inner, parent_ref)?.not());
+                    continue;
+                }
+            }
+            if model.associations.contains_key(key) {
+                if let Some((q, inner)) = parse_quantifier(v) {
+                    all = all.add(quantifier(cx, model, key, q, inner, parent_ref)?);
+                    continue;
+                }
+            }
+        }
+        match key.as_str() {
+            "and" | "or" => {
+                let list = match v {
+                    Value::Array(a) => a.clone(),
+                    Value::Null => continue,
+                    other => vec![other.clone()],
+                };
+                let mut parts = Vec::new();
+                for item in &list {
+                    if let Value::Object(io) = item {
+                        if !io.is_empty() {
+                            parts.push(object(cx, model, io, parent_ref)?);
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    // Sequelize: an empty `or` is `0 = 1`, an empty `and` nothing
+                    if key == "or" {
+                        all = all.add(Expr::cust("0 = 1"));
+                    }
+                    continue;
+                }
+                let mut c = if key == "and" {
+                    Condition::all()
+                } else {
+                    Condition::any()
+                };
+                for p in parts {
+                    c = c.add(p);
+                }
+                all = all.add(c);
+            }
+            field => {
+                let Some(meta) = model.field(field) else {
+                    return Err(Error::msg(format!("unknown filter field {field}")));
+                };
+                let Value::Object(ops) = v else {
+                    if matches!(v, Value::Null) {
+                        all = all.add(col(&meta.column).is_null());
+                        continue;
+                    }
+                    return Err(Error::msg(format!("bad filter for {field}")));
+                };
+                for (op, value) in ops {
+                    all = all.add(operator(cx, &meta.column, op, &typed(meta, value))?);
+                }
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Values as the column's type: an integer column compares with numbers
+/// (a decoded global id arrives as a string; Postgres will not compare
+/// `integer = text`).
+fn typed(meta: &crate::model::FieldMeta, v: &Value) -> Value {
+    let integral = matches!(
+        meta.data_type.name.as_str(),
+        "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT"
+    );
+    if !integral {
+        return v.clone();
+    }
+    match v {
+        // not a number: inlined as a literal (as Sequelize sends it), so the
+        // database reports the bad value itself
+        Value::String(s) => s
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| serde_json::json!({ "$sql_literal": s })),
+        Value::Array(a) => Value::Array(a.iter().map(|x| typed(meta, x)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `Expr::cust_with_exprs` with `$1`, `$2`, ... in any backend: Postgres
+/// numbers its placeholders, SQLite and MySQL take `?` in order.
+fn custom<T: Into<String>, I: IntoIterator<Item = SimpleExpr>>(
+    backend: DbBackend,
+    tpl: T,
+    exprs: I,
+) -> SimpleExpr {
+    let tpl: String = tpl.into();
+    let exprs: Vec<SimpleExpr> = exprs.into_iter().collect();
+    if backend == DbBackend::Postgres {
+        return Expr::cust_with_exprs(tpl, exprs);
+    }
+    // `$n` → `?`, with the expressions reordered to match
+    let mut order = Vec::new();
+    let mut out = String::new();
+    let mut chars = tpl.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '$' && chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+            let mut n = String::new();
+            while let Some(d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                n.push(*d);
+                chars.next();
+            }
+            order.push(n.parse::<usize>().unwrap_or(1) - 1);
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    let ordered: Vec<SimpleExpr> = order.into_iter().map(|i| exprs[i].clone()).collect();
+    Expr::cust_with_exprs(out, ordered)
+}
+
+/// An SQL string literal (quotes doubled).
+fn sql_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn json_to_expr(v: &Value) -> SimpleExpr {
+    if let Some(Value::String(lit)) = v.get("$sql_literal") {
+        return Expr::cust(sql_literal(lit));
+    }
+    match v {
+        Value::Null => Expr::value(sea_orm::Value::String(None)),
+        Value::Bool(b) => Expr::value(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Expr::value(i),
+            None => Expr::value(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(s) => Expr::value(s.clone()),
+        other => Expr::value(other.to_string()),
+    }
+}
+
+fn list(v: &Value) -> Vec<SimpleExpr> {
+    match v {
+        Value::Array(a) => a.iter().map(json_to_expr).collect(),
+        Value::Null => vec![],
+        other => vec![json_to_expr(other)],
+    }
+}
+
+fn operator(cx: &FilterCtx, column: &str, op: &str, v: &Value) -> Result<Condition, Error> {
+    let c = || col(column);
+    let text = || match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let e: SimpleExpr = match op {
+        "eq" => {
+            if matches!(v, Value::Null) {
+                c().is_null()
+            } else {
+                c().eq(json_to_expr(v))
+            }
+        }
+        "ne" => {
+            if matches!(v, Value::Null) {
+                c().is_not_null()
+            } else {
+                c().ne(json_to_expr(v))
+            }
+        }
+        "gt" => c().gt(json_to_expr(v)),
+        "gte" => c().gte(json_to_expr(v)),
+        "lt" => c().lt(json_to_expr(v)),
+        "lte" => c().lte(json_to_expr(v)),
+        // `IS` takes a literal (`IS NULL`, `IS TRUE`), never a parameter
+        "is" => match v {
+            Value::Null => c().is_null(),
+            Value::Bool(b) => custom(
+                cx.backend,
+                if *b { "$1 IS TRUE" } else { "$1 IS FALSE" },
+                [c()],
+            ),
+            other => c().eq(json_to_expr(other)),
+        },
+        // Sequelize: `not` is `IS NOT` for null and booleans, `!=` otherwise
+        "not" => match v {
+            Value::Null => c().is_not_null(),
+            Value::Bool(b) => custom(
+                cx.backend,
+                if *b {
+                    "$1 IS NOT TRUE"
+                } else {
+                    "$1 IS NOT FALSE"
+                },
+                [c()],
+            ),
+            other => c().ne(json_to_expr(other)),
+        },
+        "like" => c().like(text()),
+        "notLike" => c().not_like(text()),
+        "iLike" | "notILike" => {
+            let pattern = text();
+            let e = if cx.backend == DbBackend::Postgres {
+                custom(
+                    cx.backend,
+                    format!(
+                        "$1 {} $2",
+                        if op == "iLike" { "ILIKE" } else { "NOT ILIKE" }
+                    ),
+                    [c(), Expr::value(pattern)],
+                )
+            } else if op == "iLike" {
+                c().like(pattern)
+            } else {
+                c().not_like(pattern)
+            };
+            e
+        }
+        // no escaping: `%` and `_` in the value stay wildcards (as in gqlize)
+        "startsWith" => c().like(format!("{}%", text())),
+        "endsWith" => c().like(format!("%{}", text())),
+        "substring" => c().like(format!("%{}%", text())),
+        "in" => {
+            let l = list(v);
+            if l.is_empty() {
+                // Sequelize renders `IN (NULL)`: matches nothing
+                Expr::cust("0 = 1")
+            } else {
+                c().is_in(l)
+            }
+        }
+        "notIn" => {
+            let l = list(v);
+            if l.is_empty() {
+                return Ok(Condition::all());
+            }
+            c().is_not_in(l)
+        }
+        "between" | "notBetween" => {
+            // only the first two values are read; missing ones are NULL
+            let mut it = list(v).into_iter();
+            let a = it.next().unwrap_or_else(|| json_to_expr(&Value::Null));
+            let b = it.next().unwrap_or_else(|| json_to_expr(&Value::Null));
+            if op == "between" {
+                c().between(a, b)
+            } else {
+                c().not_between(a, b)
+            }
+        }
+        "contains" | "contained" | "overlap" | "adjacent" | "strictLeft" | "strictRight"
+        | "noExtendRight" | "noExtendLeft" | "regexp" | "notRegexp" | "iRegexp" | "notIRegexp" => {
+            if cx.backend != DbBackend::Postgres {
+                return Err(Error::msg(format!(
+                    "gqlize: the \"{op}\" operator requires the postgres dialect"
+                )));
+            }
+            let sql_op = match op {
+                "contains" => "@>",
+                "contained" => "<@",
+                "overlap" => "&&",
+                "adjacent" => "-|-",
+                "strictLeft" => "<<",
+                "strictRight" => ">>",
+                "noExtendRight" => "&<",
+                "noExtendLeft" => "&>",
+                "regexp" => "~",
+                "notRegexp" => "!~",
+                "iRegexp" => "~*",
+                _ => "!~*",
+            };
+            // Sequelize: `contains` / `contained` take an `ARRAY[...]`; the
+            // range operators a range literal (an untyped string)
+            let rhs = match (op, v) {
+                ("contains" | "contained", Value::Array(items)) => {
+                    // inlined, as Sequelize does (`ARRAY['a']`); sea-query
+                    // would read a bracketed placeholder as a quoted name
+                    let parts: Vec<String> = items
+                        .iter()
+                        .map(|i| match i {
+                            Value::String(s) => sql_literal(s),
+                            Value::Number(n) => n.to_string(),
+                            Value::Bool(b) => b.to_string().to_uppercase(),
+                            Value::Null => "NULL".into(),
+                            other => sql_literal(&other.to_string()),
+                        })
+                        .collect();
+                    Expr::cust(format!("ARRAY[{}]", parts.join(",")))
+                }
+                (_, Value::Array(items)) => {
+                    let parts: Vec<String> = items
+                        .iter()
+                        .map(|i| match i {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect();
+                    Expr::cust(sql_literal(&format!("[{})", parts.join(","))))
+                }
+                (_, other) => json_to_expr(other),
+            };
+            custom(cx.backend, format!("$1 {sql_op} $2"), [c(), rhs])
+        }
+        other => return Err(Error::msg(format!("unknown operator `{other}`"))),
+    };
+    Ok(Condition::all().add(e))
+}

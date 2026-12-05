@@ -1,0 +1,39 @@
+[package]
+name = "ormize"
+description = "A Rust port of gqlize's ormize: gqlize-style models over SeaORM entities, with filters, reads, writes, permissions, scopes, Postgres row-level security, hooks, CSV import and a read cache. No GraphQL."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/Azerothian/ormize-rs"
+publish = false
+
+[features]
+default = ["sqlite"]
+sqlite = ["sea-orm/sqlx-sqlite"]
+postgres = ["sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls"]
+mysql = ["sea-orm/sqlx-mysql", "sea-orm/runtime-tokio-rustls"]
+
+[dependencies]
+sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros", "with-json", "with-chrono", "with-rust_decimal", "with-uuid"] }
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+rust_decimal = "1"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.11"
+tracing = "0.1"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints.clippy]
+await_holding_lock = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
