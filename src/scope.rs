@@ -47,6 +47,24 @@ pub struct ScopeCx {
     /// once it commits (a read outside it may have cached the old rows under
     /// the new generation in between).
     pub after_commit: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The queries the request's reads have sent ([`crate::read::Reader::queries`]).
+    pub queries: Arc<std::sync::atomic::AtomicUsize>,
+    /// When set, what the request's relationship reads waited on, in order:
+    /// a batched load by its batch shape ([`crate::read::Batches::load`]),
+    /// anything else as `None` (gqlize's incremental delivery tells from it
+    /// which deferred work resolves together).
+    pub trace: Option<Arc<std::sync::Mutex<Vec<Option<String>>>>>,
+}
+
+impl ScopeCx {
+    /// Record a relationship read in [`Self::trace`], when tracing.
+    pub fn traced(&self, event: Option<&str>) {
+        if let Some(t) = &self.trace {
+            t.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(event.map(str::to_string));
+        }
+    }
 }
 
 /// `ScopeDeniedError`.
@@ -80,6 +98,8 @@ impl ScopeCx {
             read_wrap: false,
             rls_identity: None,
             after_commit: Default::default(),
+            queries: Default::default(),
+            trace: None,
         }
     }
 

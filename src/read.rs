@@ -101,6 +101,9 @@ pub struct Reader<'a> {
     pub read_wrap: bool,
     /// Who reads RLS models (part of their cache keys).
     pub rls_identity: Option<String>,
+    /// Counts the queries this reader sends (a request's, to tell work that
+    /// reached the database from work that did not).
+    pub queries: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl<'a> Reader<'a> {
@@ -111,6 +114,13 @@ impl<'a> Reader<'a> {
             vary: None,
             read_wrap: false,
             rls_identity: None,
+            queries: None,
+        }
+    }
+
+    fn sent(&self) {
+        if let Some(q) = &self.queries {
+            q.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -355,6 +365,7 @@ impl<'a> Reader<'a> {
     }
 
     async fn list_raw(&self, db: Db<'_>, m: &Model, q: &ListQuery) -> Result<Vec<Row>, OrmError> {
+        self.sent();
         let condition = self.condition_deleted(
             m,
             q.where_.as_ref(),
@@ -396,6 +407,7 @@ impl<'a> Reader<'a> {
     }
 
     async fn count_uncached(&self, db: Db<'_>, m: &Model, q: &ListQuery) -> Result<u64, OrmError> {
+        self.sent();
         let hooks = !q.no_count_hooks
             && (m.methods.hooks.contains_key("beforeCount")
                 || m.methods.hooks.contains_key("afterCount"));
@@ -457,6 +469,7 @@ impl<'a> Reader<'a> {
             .cond_where(condition)
             .to_owned();
         let stmt = self.backend.build(&select);
+        self.sent();
         let row = match db {
             Db::Conn(c) => sea_orm::ConnectionTrait::query_one_raw(c, stmt).await?,
             Db::Txn(c) => sea_orm::ConnectionTrait::query_one_raw(c, stmt).await?,
@@ -624,6 +637,7 @@ impl<'a> Reader<'a> {
             _ => outer.to_string(sea_orm::sea_query::SqliteQueryBuilder),
         };
         let stmt = sea_orm::Statement::from_string(self.backend, sql);
+        self.sent();
         let results = match db {
             Db::Conn(c) => sea_orm::ConnectionTrait::query_all_raw(c, stmt).await?,
             Db::Txn(c) => sea_orm::ConnectionTrait::query_all_raw(c, stmt).await?,
