@@ -783,6 +783,11 @@ where, limit}`:
      compare numerically; a number and a numeric string compare equal), after
      not-null validation.
    - A write sets `updatedAt` and re-reads it from the database.
+   - A row whose `UPDATE` the database reports as changing nothing (Postgres
+     row-level security that lets the role see the row but not update it, a
+     trigger) is **left out of the result** and gets no `after*` hooks and no
+     nested verbs, exactly as a row outside the scope (§9.8). A row with no
+     changed field is not written and stays in the result.
 5. Nested verbs per row, then the scope re-check on every row.
 
 ### 9.5 Delete, restore, select
@@ -792,12 +797,14 @@ where, limit}`:
   not used) and `beforeDestroy` (likewise only vetoes); a paranoid model sets
   `deletedAt` (and the returned `updatedAt`) to now, otherwise the row is
   deleted by key; `afterDestroy` may reshape the returned row. Returns the
-  deleted rows.
+  deleted rows; a row the database did not delete or soft-delete (0
+  affected rows) is left out and gets no `afterDestroy` (§9.8).
 - `restore(db, model, where)`: only for a paranoid model (else `restore is
   not available for <M>: the model does not soft delete`). Scoped where for
   `Update`, reads with `Deleted::Only`; per row `before`
   (`Event::MutationUpdate`, veto), `beforeRestore` (veto), `deletedAt =
-  NULL`, `afterRestore`; then the scope re-check.
+  NULL`, `afterRestore`; then the scope re-check. A row the database did not
+  restore is left out and gets no `afterRestore` (§9.8).
 - `select(db, model, entry)`: scoped where for `Update`, reads with `limit`,
   then runs `entry.input`'s nested verbs on each row. It writes nothing
   itself.
@@ -827,6 +834,12 @@ with that scope.
 | `restore` | Related rows (deleted included) matching the filter with a truthy `deletedAt` get `deletedAt = NULL`. No hooks. |
 | `select` | Per entry `{where, input}`: nested verbs recurse on the matching related rows. |
 
+A link write the database refuses (§9.8) leaves that row as it was: a
+belongsTo parent keeps its foreign key (in the database and in the returned
+row), a nested `update` target the database did not write gets none of its
+own nested verbs, and multi-row link writes (`add`, `set`, `remove`,
+`restore`) change only the rows the database accepts.
+
 In through mode a `belongsToMany` link entry may be `{where, through}`.
 The link scope check (`assert_link`) re-checks the update scope of whatever
 row's key moved: the parent for `belongsTo`, else the targets. Adding join
@@ -854,6 +867,22 @@ rows is treated as the source's write; no target scope is re-checked.
   file's rows as `after` returned them (a non-object drops the row), as
   `write_csv` does, and every labelled row as written. `before` / `after`
   see the writer's `args`.
+
+### 9.8 Writes the database refuses
+
+ormize's scope (§12) decides which rows a write matches; the database may
+still refuse to change one of them (Postgres row-level security: a request
+running as an RLS role whose `UPDATE` / `DELETE` policy excludes a row its
+`SELECT` policy shows; a trigger). Every root update, delete and restore
+writes row by row and reads the database's affected-row count: a row the
+database did not change is treated as a row outside the scope, that is,
+silently left out of what the call returns (no error, not even under
+`ScopeMiss::Throw`, which concerns a scope that denies the whole
+operation). It never comes back as if written. `after` runs only on rows
+that were written. A CSV update or delete row whose write the database
+refused therefore matched nothing (`CSV_ROW_NO_MATCH`), and the upload
+rolls back. Creates are unaffected: a refused `INSERT` (an RLS `WITH CHECK`)
+is a database error.
 
 ---
 
@@ -1396,6 +1425,9 @@ excluded.
 - **Scope is re-checked.** Every root create / update / restore and every
   link that moves a key is re-counted under the scope after the write and
   rolled back if it escaped (§12.4).
+- **Only written rows are reported.** A row the database refused to update,
+  delete or restore (0 affected rows) is left out, like a row outside the
+  scope (§9.8).
 - **Claimed writes have one path.** A claimed model is written by ormize only
   under `ScopeCx::direct` (§13); CSV to it goes to the plugin or is refused.
 - **Deterministic shape.** Fields, associations and models keep definition
@@ -1440,7 +1472,7 @@ purpose is in the table above.
 | `tests/rls.rs` + `tests/rls/` | RLS conformance. Every fixture in `tests/rls/fixtures` (`compile`, `declared`, `errors`, `hops`, `runtime`) is run through the port and compared **byte for byte** with `tests/rls/golden`, written by the real gqlize via `tests/rls/harness.ts` and `tests/rls/regen.sh` (gqlize commit `1da633259e3f403a2247b7223a98fb773c061ac0`, run in a `node:24-bookworm` container). Tests: `declared_policies`, `compiled_role_rules`, `hop_functions`, `errors_and_edge_cases`, `transaction_runtime`. Goldens are never edited by hand: add a fixture and regenerate. |
 | `tests/adapters.rs` | One scenario (creates with nested creates, a failing entry rolling back as a whole, filters / ordering / paging, an eager find, update and delete, savepoints, a dropped transaction rolling back) run through each adapter on SQLite; with both adapters on, they must agree row for row. With `ORMIZE_PG_A`/`_B` or `ORMIZE_MYSQL_A`/`_B` (two empty databases each) the same comparison runs on Postgres / MySQL, skipped otherwise. Also: a Diesel `table!` as a model, a SeaORM entity model on its own adapter (pool and transactions), and that a SeaORM entity model fails cleanly on another adapter. |
 | `tests/plugin.rs` | A claimed model's `mutate` goes to the plugin (nothing written, context passed, `MutationArgs` survive a JSON round trip); an unclaimed model is written; a `direct` scope writes the claimed model; CSV uploads to a claimed model go to `MutationPlugin::csv` (with their `apply`), or are refused by the default and write nothing. |
-| `tests/writes.rs` | `RoleBased` `any` on create (the forced value and the OR, a forged value refused, a create never unscoped); the create re-check catching a hook that moves a forced value (for `own` and `any`); transforms from `MutationArgs::apply` only, on create and update; `write_import` returning `after`'s rows; `add` refused on belongsTo / hasOne, `remove` taking `true` / `false` only, `set` linking. |
+| `tests/writes.rs` | `RoleBased` `any` on create (the forced value and the OR, a forged value refused, a create never unscoped); the create re-check catching a hook that moves a forced value (for `own` and `any`); transforms from `MutationArgs::apply` only, on create and update; `write_import` returning `after`'s rows; `add` refused on belongsTo / hasOne, `remove` taking `true` / `false` only, `set` linking; writes the database refuses (SQLite `RAISE(IGNORE)` triggers standing in for row-level security) left out of update, soft and hard delete and restore results, a refused belongsTo link keeping the parent's key, a refused CSV update row `CSV_ROW_NO_MATCH`. |
 | `tests/replicas.rs` | `ReadReplicas` over two SQLite files that do not replicate: writes land on the primary, a read outside a transaction is answered by the replica, reads and writes inside a transaction run on the primary, and with no replicas everything reads the primary. |
 | `tests/common/` | A SQLite file through whichever adapter is compiled in (SeaORM, else Diesel) and the registry's tables, so `plugin`, `writes` and `replicas` run under every feature set. |
 | Unit tests in `src/` | `adapter::replicas` (`is_read`), `cache` (concurrent reads share one fetch; invalidation), `csv` (`write_csv` quoting), `csv::read` (csv-parse behaviour),

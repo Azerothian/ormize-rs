@@ -420,3 +420,176 @@ async fn to_one_relationships_refuse_add_and_take_remove_true() {
     let bob = all(&registry, &pool, "Author").await[1]["id"].clone();
     assert_eq!(all(&registry, &pool, "Post").await[0]["authorId"], bob);
 }
+
+fn frozen() -> Registry {
+    registry(json!([
+        { "name": "Author", "define": { "name": { "type": "STRING" } } },
+        {
+            "name": "Doc",
+            "define": { "title": { "type": "STRING" }, "frozen": { "type": "BOOLEAN" } },
+            "options": { "paranoid": true },
+            "relationships": [ { "type": "belongsTo", "model": "Author", "name": "author" } ]
+        },
+        {
+            "name": "Note",
+            "define": { "text": { "type": "STRING" }, "frozen": { "type": "BOOLEAN" } },
+            "options": { "timestamps": false }
+        }
+    ]))
+}
+
+async fn sql(pool: &Pool, sql: &str) {
+    pool.execute(ormize::adapter::Stmt {
+        sql: sql.into(),
+        values: vec![],
+    })
+    .await
+    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// Writes the database silently refuses (Postgres row-level security: the
+/// row is visible but the UPDATE / DELETE matches nothing; here a trigger
+/// that `RAISE(IGNORE)`s) are reported as rows outside the scope are: left
+/// out of the answer, never as written.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_the_database_refuses_are_not_reported_as_written() {
+    let registry = frozen();
+    let (_db, pool) = setup("refused", &registry).await;
+    for table in ["Docs", "Notes"] {
+        for op in ["UPDATE", "DELETE"] {
+            sql(
+                &pool,
+                &format!(
+                    "CREATE TRIGGER \"{table}_{op}\" BEFORE {op} ON \"{table}\" \
+                     WHEN OLD.frozen = 1 BEGIN SELECT RAISE(IGNORE); END"
+                ),
+            )
+            .await;
+        }
+    }
+    let w = writer(&registry, &pool, None);
+    let docs = |rows: &[Row]| -> Vec<Value> { rows.iter().map(|r| r["title"].clone()).collect() };
+    for (title, frozen) in [("open", false), ("frozen", true)] {
+        w.mutate("Doc", &create(json!({ "title": title, "frozen": frozen })))
+            .await
+            .unwrap();
+        w.mutate("Note", &create(json!({ "text": title, "frozen": frozen })))
+            .await
+            .unwrap();
+    }
+    w.mutate("Author", &create(json!({ "name": "ann" })))
+        .await
+        .unwrap();
+    let frozen_id = all(&registry, &pool, "Doc").await[1]["id"].clone();
+
+    // update: only the row written comes back
+    let rows = w
+        .mutate(
+            "Doc",
+            &MutationArgs {
+                update: vec![json!({ "where": {}, "input": { "title": "edited" } })],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(docs(&rows), vec![json!("edited")]);
+    assert_eq!(
+        docs(&all(&registry, &pool, "Doc").await),
+        vec![json!("edited"), json!("frozen")]
+    );
+
+    // a nested link the database refuses leaves the parent's key as it was
+    let rows = w
+        .mutate(
+            "Doc",
+            &MutationArgs {
+                update: vec![json!({
+                    "where": { "id": { "eq": frozen_id } },
+                    "input": { "author": { "set": { "name": { "eq": "ann" } } } }
+                })],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["authorId"], Value::Null);
+    assert_eq!(
+        all(&registry, &pool, "Doc").await[1]["authorId"],
+        Value::Null
+    );
+
+    // CSV: a row the database refuses matched nothing
+    let err = w
+        .write_csv(
+            "Doc",
+            CsvOperation::Update,
+            &[(
+                1,
+                RowArgs {
+                    input: Some(json!({ "title": "csv" })),
+                    where_: Some(json!({ "id": { "eq": frozen_id } })),
+                },
+            )],
+            None,
+        )
+        .await
+        .expect_err("refused CSV row");
+    assert_eq!(err.code, "CSV_ROW_NO_MATCH");
+
+    // soft delete: only the row deleted comes back
+    let rows = w
+        .mutate(
+            "Doc",
+            &MutationArgs {
+                delete: vec![json!({})],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(docs(&rows), vec![json!("edited")]);
+    assert_eq!(
+        docs(&all(&registry, &pool, "Doc").await),
+        vec![json!("frozen")]
+    );
+
+    // restore: freeze the deleted row, and it cannot come back
+    sql(
+        &pool,
+        "UPDATE \"Docs\" SET frozen = 1 WHERE title = 'edited'",
+    )
+    .await;
+    let rows = w
+        .mutate(
+            "Doc",
+            &MutationArgs {
+                restore: vec![json!({})],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(
+        docs(&all(&registry, &pool, "Doc").await),
+        vec![json!("frozen")]
+    );
+
+    // hard delete
+    let rows = w
+        .mutate(
+            "Note",
+            &MutationArgs {
+                delete: vec![json!({})],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], "open");
+    let left = all(&registry, &pool, "Note").await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["text"], "frozen");
+}

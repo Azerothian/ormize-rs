@@ -740,26 +740,44 @@ impl<'a> Writer<'a> {
         Condition::all().add(Expr::col(Alias::new(pk)).is_in(vals))
     }
 
-    /// `UPDATE <m> SET <values> [, updatedAt = now] WHERE pk IN (rows)`.
+    /// `UPDATE <m> SET <values> [, updatedAt = now] WHERE pk IN (rows)`:
+    /// the number of rows the database says it changed. Fewer than asked
+    /// means the database refused some (Postgres row-level security, a
+    /// trigger) though ormize's own scope let them through.
     async fn update_rows(
         &self,
         db: Db<'_>,
         m: &Model,
         rows: &[&Row],
         mut values: Map<String, Value>,
-    ) -> Result<(), OrmError> {
+    ) -> Result<u64, OrmError> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         if Self::has_timestamps(m) {
             values.insert("updatedAt".into(), Value::String(now()));
         }
         let cols = to_columns(m, &values);
+        if cols.is_empty() {
+            // nothing to write: nothing was refused either
+            return Ok(rows.len() as u64);
+        }
         self.reader()
             .entity(m)?
             .update(db, cols, Self::pk_condition(m, rows))
-            .await?;
-        Ok(())
+            .await
+    }
+
+    /// One row's update: whether the database wrote it. A row it did not
+    /// write is reported as a row outside the scope is: left out.
+    async fn update_row(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        row: &Row,
+        values: Map<String, Value>,
+    ) -> Result<bool, OrmError> {
+        Ok(self.update_rows(db, m, &[row], values).await? > 0)
     }
 
     // ----- create (C) ----------------------------------------------------------
@@ -919,7 +937,10 @@ impl<'a> Writer<'a> {
             .await?;
         let base_values = self.process_inputs(m, &decoded)?;
         let hooked = !m.methods.hooks.is_empty();
-        for row in rows.iter_mut() {
+        // rows the database refused to write (row-level security): left out
+        // of the answer, as rows outside the scope are
+        let mut refused: Vec<usize> = Vec::new();
+        for (i, row) in rows.iter_mut().enumerate() {
             let values = self.apply_transforms(m, apply, base_values.clone(), Some(row))?;
             if hooked && !values.is_empty() {
                 // Sequelize `instance.update`: set, validate, `beforeUpdate` /
@@ -937,8 +958,10 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 let snapshot = row.clone();
-                self.update_rows(db, m, &[&snapshot], changed.clone())
-                    .await?;
+                if !self.update_row(db, m, &snapshot, changed.clone()).await? {
+                    refused.push(i);
+                    continue;
+                }
                 for (k, v) in changed {
                     row.insert(k, v);
                 }
@@ -965,8 +988,10 @@ impl<'a> Writer<'a> {
             if !changed.is_empty() {
                 self.validate_not_null(m, &changed, false)?;
                 let snapshot = row.clone();
-                self.update_rows(db, m, &[&snapshot], changed.clone())
-                    .await?;
+                if !self.update_row(db, m, &snapshot, changed.clone()).await? {
+                    refused.push(i);
+                    continue;
+                }
                 for (k, v) in changed {
                     row.insert(k, v);
                 }
@@ -981,6 +1006,7 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        let mut rows = keep_written(rows, &refused);
         for row in rows.iter_mut() {
             self.relationships(db, model, row, &input).await?;
         }
@@ -1017,7 +1043,8 @@ impl<'a> Writer<'a> {
                 },
             )
             .await?;
-        for row in rows.iter_mut() {
+        let mut refused: Vec<usize> = Vec::new();
+        for (i, row) in rows.iter_mut().enumerate() {
             m.before(
                 Event::MutationDelete,
                 Value::Object(row.clone()),
@@ -1031,22 +1058,30 @@ impl<'a> Writer<'a> {
                 let n = now();
                 let mut values = Map::new();
                 values.insert("deletedAt".into(), Value::String(n.clone()));
-                self.update_rows(db, m, &[&snapshot], values).await?;
+                if !self.update_row(db, m, &snapshot, values).await? {
+                    refused.push(i);
+                    continue;
+                }
                 row.insert("deletedAt".into(), Value::String(n.clone()));
                 if Self::has_timestamps(m) {
                     row.insert("updatedAt".into(), Value::String(n));
                 }
             } else {
-                self.reader()
+                let deleted = self
+                    .reader()
                     .entity(m)?
                     .delete(db, Self::pk_condition(m, &[&snapshot]))
                     .await?;
+                if deleted == 0 {
+                    refused.push(i);
+                    continue;
+                }
             }
             let mut inst = Value::Object(row.clone());
             m.run_hooks(&["afterDestroy"], &mut inst)?;
             *row = inst.as_object().cloned().unwrap_or_default();
         }
-        Ok(rows)
+        Ok(keep_written(rows, &refused))
     }
 
     pub async fn restore(
@@ -1080,7 +1115,8 @@ impl<'a> Writer<'a> {
                 },
             )
             .await?;
-        for row in rows.iter_mut() {
+        let mut refused: Vec<usize> = Vec::new();
+        for (i, row) in rows.iter_mut().enumerate() {
             m.before(
                 Event::MutationUpdate,
                 Value::Object(row.clone()),
@@ -1092,7 +1128,10 @@ impl<'a> Writer<'a> {
             let snapshot = row.clone();
             let mut values = Map::new();
             values.insert("deletedAt".into(), Value::Null);
-            self.update_rows(db, m, &[&snapshot], values).await?;
+            if !self.update_row(db, m, &snapshot, values).await? {
+                refused.push(i);
+                continue;
+            }
             row.insert("deletedAt".into(), Value::Null);
             if Self::has_timestamps(m) {
                 row.insert("updatedAt".into(), Value::String(now()));
@@ -1101,6 +1140,7 @@ impl<'a> Writer<'a> {
             m.run_hooks(&["afterRestore"], &mut inst)?;
             *row = inst.as_object().cloned().unwrap_or_default();
         }
+        let rows = keep_written(rows, &refused);
         let refs: Vec<&Row> = rows.iter().collect();
         self.assert_in_scope(db, model, ScopeOperation::Update, &refs)
             .await?;
@@ -1484,8 +1524,10 @@ impl<'a> Writer<'a> {
                 let mut values = Map::new();
                 values.insert(assoc.foreign_key.clone(), new.clone());
                 let snapshot = row.clone();
-                self.update_rows(db, m, &[&snapshot], values).await?;
-                row.insert(assoc.foreign_key.clone(), new);
+                // a parent the database would not write keeps its key
+                if self.update_row(db, m, &snapshot, values).await? {
+                    row.insert(assoc.foreign_key.clone(), new);
+                }
             }
             RelationshipKind::HasOne => {
                 let key = row.get(&assoc.source_key).cloned().unwrap_or(Value::Null);
@@ -1496,13 +1538,13 @@ impl<'a> Writer<'a> {
                     if target.is_none_or(|n| n.get(&t.primary_key) != old.get(&t.primary_key)) {
                         let mut v = Map::new();
                         v.insert(assoc.foreign_key.clone(), Value::Null);
-                        self.update_rows(db, t, &[old], v).await?;
+                        self.update_row(db, t, old, v).await?;
                     }
                 }
                 if let Some(n) = target {
                     let mut v = Map::new();
                     v.insert(assoc.foreign_key.clone(), key);
-                    self.update_rows(db, t, &[n], v).await?;
+                    self.update_row(db, t, n, v).await?;
                 }
             }
             _ => {}
@@ -1524,7 +1566,8 @@ impl<'a> Writer<'a> {
             assoc.foreign_key.clone(),
             row.get(&assoc.source_key).cloned().unwrap_or(Value::Null),
         );
-        self.update_rows(db, t, children, v).await
+        self.update_rows(db, t, children, v).await?;
+        Ok(())
     }
 
     async fn rel_create(
@@ -1611,8 +1654,11 @@ impl<'a> Writer<'a> {
                     .collect();
                 if !changed.is_empty() {
                     let snapshot = target.clone();
-                    self.update_rows(db, t, &[&snapshot], changed.clone())
-                        .await?;
+                    if !self.update_row(db, t, &snapshot, changed.clone()).await? {
+                        // refused by the database: as if out of scope, so
+                        // its nested verbs do not run either
+                        continue;
+                    }
                     for (k, val) in changed {
                         target.insert(k, val);
                     }
@@ -1915,6 +1961,19 @@ impl<'a> Writer<'a> {
         }
         Ok(())
     }
+}
+
+/// `rows` without those at the `refused` positions (writes the database
+/// did not make).
+fn keep_written(rows: Vec<Row>, refused: &[usize]) -> Vec<Row> {
+    if refused.is_empty() {
+        return rows;
+    }
+    rows.into_iter()
+        .enumerate()
+        .filter(|(i, _)| !refused.contains(i))
+        .map(|(_, r)| r)
+        .collect()
 }
 
 /// The rows a link entry found, and its `through` values.
