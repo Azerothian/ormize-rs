@@ -38,6 +38,35 @@ fn registry() -> Registry {
             "name": "Tag",
             "define": { "label": { "type": "STRING", "allowNull": false } },
             "options": { "timestamps": false }
+        },
+        {
+            "name": "Shelf",
+            "define": { "name": { "type": "STRING", "allowNull": false } },
+            "relationships": [
+                { "type": "hasMany", "model": "Book", "name": "books", "options": { "foreignKey": "shelfId" } },
+                { "type": "hasOne", "model": "Plaque", "name": "plaque", "options": { "foreignKey": "shelfId" } },
+                { "type": "belongsToMany", "model": "Genre", "name": "genres", "options": { "through": "ShelfGenres" } }
+            ]
+        },
+        {
+            "name": "Book",
+            "define": {
+                "title": { "type": "STRING", "allowNull": false },
+                "shelfId": { "type": "INTEGER", "allowNull": false }
+            },
+            "relationships": [ { "type": "belongsTo", "model": "Shelf", "name": "shelf" } ]
+        },
+        {
+            "name": "Plaque",
+            "define": {
+                "text": { "type": "STRING", "allowNull": false },
+                "shelfId": { "type": "INTEGER", "allowNull": false }
+            }
+        },
+        {
+            "name": "Genre",
+            "define": { "label": { "type": "STRING", "allowNull": false } },
+            "options": { "timestamps": false }
         }
     ]))
     .expect("definitions");
@@ -144,6 +173,124 @@ async fn scenario(pool: Pool) -> Vec<Value> {
         .await
         .expect("count");
     assert_eq!(n, 2, "the failed entry left nothing behind");
+
+    // nested creates into NOT NULL foreign keys: each child is written
+    // with its parent's key (hasMany, hasOne), a belongsToMany's target
+    // through its join row; under a create and under an update
+    let shelves = writer
+        .mutate(
+            "Shelf",
+            &MutationArgs {
+                create: vec![json!({
+                    "name": "Oak",
+                    "books": { "create": [ { "title": "Dune" }, { "title": "Emma" } ] },
+                    "plaque": { "create": { "text": "est. 1999" } },
+                    "genres": { "create": [ { "label": "sf" } ] }
+                })],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("nested creates under a create");
+    let oak = shelves[0]["id"].clone();
+    assert!(!oak.is_null());
+    let updated = writer
+        .mutate(
+            "Shelf",
+            &MutationArgs {
+                update: vec![json!({
+                    "where": { "id": { "eq": oak } },
+                    "input": { "books": { "create": [ { "title": "Ulysses" } ] } }
+                })],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("nested creates under an update");
+    assert_eq!(updated.len(), 1);
+    // a belongsTo create: the shelf first, the book written on it
+    let made = writer
+        .mutate(
+            "Book",
+            &MutationArgs {
+                create: vec![json!({ "title": "Kim", "shelf": { "create": { "name": "Elm" } } })],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a belongsTo create");
+    let elm = made[0]["shelfId"].clone();
+    assert!(!elm.is_null() && elm != oak, "{made:?}");
+    let ordered = ListQuery {
+        order: vec![("id".into(), false)],
+        ..Default::default()
+    };
+    let books = reader.list(&*pool, "Book", &ordered).await.expect("books");
+    let stored: Vec<Value> = books
+        .iter()
+        .map(|b| json!([b["title"], b["shelfId"]]))
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            json!(["Dune", oak]),
+            json!(["Emma", oak]),
+            json!(["Ulysses", oak]),
+            json!(["Kim", elm])
+        ],
+        "every book stored on its shelf"
+    );
+    let plaques = reader
+        .list(&*pool, "Plaque", &ordered)
+        .await
+        .expect("plaques");
+    assert_eq!(plaques.len(), 1);
+    assert_eq!(plaques[0]["shelfId"], oak, "the plaque stored on its shelf");
+    let linked = reader
+        .count(
+            &*pool,
+            "Shelf",
+            &ListQuery {
+                where_: Some(json!({ "id": { "eq": oak }, "genres": { "some": { "label": { "eq": "sf" } } } })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("count through ShelfGenres");
+    assert_eq!(linked, 1, "the genre created and linked");
+    seen.push(json!([stored, plaques[0]["text"], linked]));
+    // a child that fails its own validation still fails the whole entry,
+    // with its own field named, and leaves nothing behind
+    let err = writer
+        .mutate(
+            "Shelf",
+            &MutationArgs {
+                create: vec![json!({
+                    "name": "Pine",
+                    "books": { "create": [ { "title": null } ] }
+                })],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a book without a title");
+    assert_eq!(err.message, "notNull Violation: Book.title cannot be null");
+    seen.push(json!(err.message));
+    assert_eq!(
+        reader
+            .count(&*pool, "Shelf", &ListQuery::default())
+            .await
+            .expect("count"),
+        2,
+        "the failed shelf left nothing behind"
+    );
+    assert_eq!(
+        reader
+            .count(&*pool, "Book", &ListQuery::default())
+            .await
+            .expect("count"),
+        4
+    );
 
     // filters, ordering, paging
     let q = ListQuery {

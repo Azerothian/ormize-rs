@@ -593,3 +593,148 @@ async fn writes_the_database_refuses_are_not_reported_as_written() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0]["text"], "frozen");
 }
+
+fn shelves() -> Registry {
+    registry(json!([
+        {
+            "name": "Shelf",
+            "define": { "name": { "type": "STRING" } },
+            "relationships": [
+                { "type": "hasMany", "model": "Book", "name": "books", "options": { "foreignKey": "shelfId" } },
+                { "type": "hasOne", "model": "Plaque", "name": "plaque", "options": { "foreignKey": "shelfId" } }
+            ]
+        },
+        {
+            "name": "Book",
+            "define": {
+                "title": { "type": "STRING" },
+                "shelfId": { "type": "INTEGER", "allowNull": false }
+            },
+            "relationships": [ { "type": "belongsTo", "model": "Shelf", "name": "shelf" } ]
+        },
+        {
+            "name": "Plaque",
+            "define": {
+                "text": { "type": "STRING" },
+                "shelfId": { "type": "INTEGER", "allowNull": false }
+            }
+        }
+    ]))
+}
+
+/// A nested hasMany / hasOne create is written with its parent's key: its
+/// validate and create hooks see the key (a NOT NULL foreign key passes),
+/// and a hook that points the child elsewhere is pointed back, as the link
+/// after the insert always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_creates_carry_the_parents_key_from_the_insert() {
+    let mut registry = shelves();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+    for model in ["Book", "Plaque"] {
+        for hook in ["beforeValidate", "afterValidate", "beforeCreate"] {
+            let seen = seen.clone();
+            let name = format!("{model}.{hook}");
+            registry.models[model]
+                .methods
+                .hooks
+                .entry(hook.into())
+                .or_default()
+                .push(Arc::new(move |v: &mut Value| {
+                    seen.lock()
+                        .unwrap()
+                        .push((name.clone(), v["shelfId"].clone()));
+                    Ok(())
+                }));
+        }
+    }
+    // a book titled "stray" is moved to shelf 999 by its beforeCreate
+    registry.models["Book"]
+        .methods
+        .hooks
+        .entry("beforeCreate".into())
+        .or_default()
+        .push(Arc::new(|v: &mut Value| {
+            if v["title"] == "stray" {
+                v["shelfId"] = json!(999);
+            }
+            Ok(())
+        }));
+    let (_db, pool) = setup("nested-fk", &registry).await;
+    let w = writer(&registry, &pool, None);
+    let rows = w
+        .mutate(
+            "Shelf",
+            &create(json!({
+                "name": "oak",
+                "books": { "create": [ { "title": "dune" }, { "title": "stray" } ] },
+                "plaque": { "create": { "text": "est. 1999" } }
+            })),
+        )
+        .await
+        .expect("nested create");
+    let oak = rows[0]["id"].clone();
+    let books: Vec<Value> = all(&registry, &pool, "Book")
+        .await
+        .iter()
+        .map(|b| json!([b["title"], b["shelfId"]]))
+        .collect();
+    assert_eq!(books, vec![json!(["dune", oak]), json!(["stray", oak])]);
+    let plaques = all(&registry, &pool, "Plaque").await;
+    assert_eq!(plaques.len(), 1);
+    assert_eq!(plaques[0]["shelfId"], oak);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 9, "{seen:?}");
+    for (hook, key) in &seen {
+        assert_eq!(key, &oak, "{hook} saw the parent's key: {seen:?}");
+    }
+
+    // under an update too
+    w.mutate(
+        "Shelf",
+        &MutationArgs {
+            update: vec![json!({
+                "where": { "id": { "eq": oak } },
+                "input": { "books": { "create": [ { "title": "emma" } ] } }
+            })],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("nested create under an update");
+    let last = all(&registry, &pool, "Book").await.pop().expect("a book");
+    assert_eq!(
+        (last["title"].clone(), last["shelfId"].clone()),
+        (json!("emma"), oak)
+    );
+
+    // a belongsTo create makes its target first: the book is written on it
+    let rows = w
+        .mutate(
+            "Book",
+            &create(json!({ "title": "ulysses", "shelf": { "create": { "name": "pine" } } })),
+        )
+        .await
+        .expect("belongsTo create");
+    let shelves = all(&registry, &pool, "Shelf").await;
+    assert_eq!(shelves.len(), 2);
+    assert_eq!(shelves[1]["name"], "pine");
+    assert_eq!(rows[0]["shelfId"], shelves[1]["id"]);
+    let last = all(&registry, &pool, "Book").await.pop().expect("a book");
+    assert_eq!(last["shelfId"], shelves[1]["id"], "stored on the new shelf");
+
+    // no target made (an empty input creates nothing): the key stays
+    // null, which the book's own validation refuses; nothing is stored
+    let err = w
+        .mutate(
+            "Book",
+            &create(json!({ "title": "x", "shelf": { "create": {} } })),
+        )
+        .await
+        .expect_err("no shelf");
+    assert_eq!(
+        err.message,
+        "notNull Violation: Book.shelfId cannot be null"
+    );
+    assert_eq!(all(&registry, &pool, "Book").await.len(), 4);
+    assert_eq!(all(&registry, &pool, "Shelf").await.len(), 2);
+}

@@ -792,7 +792,7 @@ impl<'a> Writer<'a> {
         input: &Value,
         apply: Option<&Map<String, Value>>,
     ) -> Result<Option<Row>, OrmError> {
-        let row = self.create_unchecked(db, model, input, apply).await?;
+        let row = self.create_unchecked(db, model, input, apply, None).await?;
         if let Some(r) = &row {
             self.assert_in_scope(db, model, ScopeOperation::Create, &[r])
                 .await?;
@@ -804,12 +804,21 @@ impl<'a> Writer<'a> {
     /// can only satisfy a scope that follows its link once the link exists,
     /// so its caller checks after linking (ormize's create deferral).
     /// Transforms run only on a root create (nested creates pass `None`).
+    ///
+    /// `link` is the foreign key a nested hasMany / hasOne create points at
+    /// its parent (`(field, parent's key)`): written with the row, so the
+    /// not-null check, the hooks and the database (a `NOT NULL` column, a
+    /// row-level security `WITH CHECK`) see the row as it is linked, not a
+    /// row without its parent. It wins over a value the input or the scope
+    /// gives, as the link that used to follow the insert did; the create's
+    /// scope re-check still runs on the linked row.
     async fn create_unchecked(
         &self,
         db: Db<'_>,
         model: &str,
         input: &Value,
         apply: Option<&Map<String, Value>>,
+        link: Option<(&str, Value)>,
     ) -> Result<Option<Row>, OrmError> {
         let m = self.model(model)?;
         let mut forced = None;
@@ -850,6 +859,12 @@ impl<'a> Writer<'a> {
             // C6: nothing to insert, no nested writes
             return Ok(None);
         }
+        if let Some((fk, key)) = link {
+            values.insert(fk.to_string(), key);
+        }
+        // a belongsTo `create` makes its target first, so this row is
+        // written with the target's key (its foreign key may be NOT NULL)
+        let raw_rest = self.create_targets_first(db, m, &raw, &mut values).await?;
         if Self::has_timestamps(m) {
             let n = now();
             let created_given = values
@@ -891,8 +906,62 @@ impl<'a> Writer<'a> {
             m.run_hooks(&["afterCreate", "afterSave"], &mut inst)?;
             row = inst.as_object().cloned().unwrap_or_default();
         }
-        self.relationships(db, model, &mut row, &raw).await?;
+        self.relationships(db, model, &mut row, &raw_rest).await?;
         Ok(Some(row))
+    }
+
+    /// A create's belongsTo `create` verbs, run before the row is written:
+    /// each target is created (its own scope re-checked: it does not depend
+    /// on this row) and its key goes into `values` (the last one wins, as
+    /// linking them in turn did; none created leaves the key null). The
+    /// input without those verbs is returned, for the rest of the nested
+    /// writes after the insert.
+    async fn create_targets_first(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        raw: &Map<String, Value>,
+        values: &mut Map<String, Value>,
+    ) -> Result<Map<String, Value>, OrmError> {
+        let mut rest = raw.clone();
+        for (name, assoc) in &m.associations {
+            if assoc.kind != RelationshipKind::BelongsTo {
+                continue;
+            }
+            let Some(rel) = raw.get(name).and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(v) = rel.get("create").filter(|v| is_truthy(v)) else {
+                continue;
+            };
+            if let Some(Value::Object(r)) = rest.get_mut(name) {
+                r.remove("create");
+            }
+            if self.verb_scope(&assoc.target, "create")?.is_none() {
+                continue;
+            }
+            let t = self.model(&assoc.target)?;
+            for item in as_list(v) {
+                let item = match (&t.methods.before, item) {
+                    (Some(_), Value::Object(o)) => {
+                        Value::Object(self.before_map(t, Event::MutationCreate, o)?)
+                    }
+                    (_, other) => other,
+                };
+                let created =
+                    Box::pin(self.create_unchecked(db, &assoc.target, &item, None, None)).await?;
+                let key = match &created {
+                    Some(c) => {
+                        self.assert_in_scope(db, &assoc.target, ScopeOperation::Create, &[c])
+                            .await?;
+                        c.get(&assoc.source_key).cloned().unwrap_or(Value::Null)
+                    }
+                    None => Value::Null,
+                };
+                values.insert(assoc.foreign_key.clone(), key);
+            }
+        }
+        Ok(rest)
     }
 
     // ----- update (D) ----------------------------------------------------------
@@ -1552,6 +1621,13 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// Whether `child`'s foreign key already holds `row`'s key (hasMany /
+    /// hasOne).
+    fn points_at(assoc: &Association, row: &Row, child: &Row) -> bool {
+        let key = row.get(&assoc.source_key).unwrap_or(&Value::Null);
+        !key.is_null() && child.get(&assoc.foreign_key) == Some(key)
+    }
+
     /// Set the foreign key of `children` to `row`'s key (hasMany add / link).
     async fn link_many(
         &self,
@@ -1587,10 +1663,22 @@ impl<'a> Writer<'a> {
                 }
                 (_, other) => other,
             };
-            let created = Box::pin(self.create_unchecked(db, &assoc.target, &item, None)).await?;
+            // a hasMany / hasOne child carries its parent's key from the
+            // insert on (its foreign key may be NOT NULL)
+            let link = matches!(
+                assoc.kind,
+                RelationshipKind::HasMany | RelationshipKind::HasOne
+            )
+            .then(|| {
+                let key = row.get(&assoc.source_key).cloned().unwrap_or(Value::Null);
+                (assoc.foreign_key.as_str(), key)
+            });
+            let created =
+                Box::pin(self.create_unchecked(db, &assoc.target, &item, None, link)).await?;
             match assoc.kind {
                 RelationshipKind::HasMany => {
-                    if let Some(c) = &created {
+                    // created linked; a hook that moved it is moved back
+                    if let Some(c) = created.as_ref().filter(|c| !Self::points_at(assoc, row, c)) {
                         self.link_many(db, assoc, row, &[c]).await?;
                     }
                 }
