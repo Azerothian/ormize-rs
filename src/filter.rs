@@ -307,6 +307,7 @@ fn object(
                     }
                     continue;
                 }
+                let bind = Bind::of(cx.backend, model, meta);
                 for (op, value) in ops {
                     all = all.add(operator(
                         cx,
@@ -314,6 +315,7 @@ fn object(
                         &meta.column,
                         op,
                         &typed(meta, value),
+                        &bind,
                     )?);
                 }
             }
@@ -391,6 +393,82 @@ fn typed(meta: &crate::model::FieldMeta, v: &Value) -> Value {
     }
 }
 
+/// How a column's filter values are bound. A date, time, uuid or JSON
+/// column compares with a value of its own type (Postgres has no
+/// `timestamptz < text`, `uuid = text` or `jsonb = text`, and SQLite keeps a
+/// uuid as a blob): the value is converted as a write would convert it
+/// ([`crate::convert::to_db_value`], with the column's real type, so a
+/// `timestamptz` compares as an instant, never through the session's time
+/// zone). A value that does not parse is inlined as a quoted literal, as
+/// Sequelize sends it, so the database reports it. Other columns bind as
+/// before ([`json_to_expr`]).
+struct Bind {
+    ty: Option<sea_query::ColumnType>,
+    /// Compare a JSON column as `jsonb` (Postgres: `json` has no `=`).
+    jsonb: bool,
+}
+
+impl Bind {
+    fn of(backend: Backend, model: &Model, meta: &crate::model::FieldMeta) -> Bind {
+        use sea_query::ColumnType as T;
+        let ty = model
+            .entity
+            .as_ref()
+            .and_then(|e| e.0.columns().into_iter().find(|c| c.name == meta.column))
+            .map(|c| c.ty)
+            .unwrap_or_else(|| crate::convert::column_type(&meta.data_type));
+        let typed = matches!(
+            ty,
+            T::DateTime
+                | T::Timestamp
+                | T::TimestampWithTimeZone
+                | T::Date
+                | T::Time
+                | T::Uuid
+                | T::Json
+                | T::JsonBinary
+        );
+        Bind {
+            jsonb: backend == Backend::Postgres && matches!(ty, T::Json | T::JsonBinary),
+            ty: typed.then_some(ty),
+        }
+    }
+
+    fn value(&self, v: &Value) -> SimpleExpr {
+        let Some(ty) = &self.ty else {
+            return json_to_expr(v);
+        };
+        let e = match crate::convert::to_db_value(ty, v) {
+            Ok(d) => Expr::value(d),
+            Err(_) => match v {
+                Value::String(s) => Expr::cust(sql_literal(s)),
+                other => json_to_expr(other),
+            },
+        };
+        if self.jsonb {
+            Expr::cust_with_exprs("CAST($1 AS jsonb)", [e])
+        } else {
+            e
+        }
+    }
+
+    fn list(&self, v: &Value) -> Vec<SimpleExpr> {
+        match v {
+            Value::Array(a) => a.iter().map(|x| self.value(x)).collect(),
+            Value::Null => vec![],
+            other => vec![self.value(other)],
+        }
+    }
+
+    fn column(&self, c: Expr) -> Expr {
+        if self.jsonb {
+            Expr::cust_with_exprs("CAST($1 AS jsonb)", [c])
+        } else {
+            c
+        }
+    }
+}
+
 /// `Expr::cust_with_exprs` with `$1`, `$2`, ... in any backend: Postgres
 /// numbers its placeholders, SQLite and MySQL take `?` in order.
 fn custom<T: Into<String>, I: IntoIterator<Item = SimpleExpr>>(
@@ -445,14 +523,6 @@ fn json_to_expr(v: &Value) -> SimpleExpr {
     }
 }
 
-fn list(v: &Value) -> Vec<SimpleExpr> {
-    match v {
-        Value::Array(a) => a.iter().map(json_to_expr).collect(),
-        Value::Null => vec![],
-        other => vec![json_to_expr(other)],
-    }
-}
-
 /// The alias the model's columns take here: [`FilterCtx::qualifier`] at
 /// the top level (not inside a quantifier's subquery).
 fn qualified<'q>(cx: &'q FilterCtx, parent_ref: &str) -> Option<&'q str> {
@@ -473,8 +543,13 @@ fn operator(
     column: &str,
     op: &str,
     v: &Value,
+    bind: &Bind,
 ) -> Result<Condition, Error> {
-    let c = || qcol(qualifier, column);
+    let raw = || qcol(qualifier, column);
+    // the column as its values compare (a JSON column as `jsonb`)
+    let c = || bind.column(raw());
+    let json_to_expr = |v: &Value| bind.value(v);
+    let list = |v: &Value| bind.list(v);
     let text = || match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -522,8 +597,8 @@ fn operator(
             ),
             other => c().ne(json_to_expr(other)),
         },
-        "like" => c().like(text()),
-        "notLike" => c().not_like(text()),
+        "like" => raw().like(text()),
+        "notLike" => raw().not_like(text()),
         "iLike" | "notILike" => {
             let pattern = text();
             let e = if cx.backend == Backend::Postgres {
@@ -533,19 +608,19 @@ fn operator(
                         "$1 {} $2",
                         if op == "iLike" { "ILIKE" } else { "NOT ILIKE" }
                     ),
-                    [c(), Expr::value(pattern)],
+                    [raw(), Expr::value(pattern)],
                 )
             } else if op == "iLike" {
-                c().like(pattern)
+                raw().like(pattern)
             } else {
-                c().not_like(pattern)
+                raw().not_like(pattern)
             };
             e
         }
         // no escaping: `%` and `_` in the value stay wildcards (as in gqlize)
-        "startsWith" => c().like(format!("{}%", text())),
-        "endsWith" => c().like(format!("%{}", text())),
-        "substring" => c().like(format!("%{}%", text())),
+        "startsWith" => raw().like(format!("{}%", text())),
+        "endsWith" => raw().like(format!("%{}", text())),
+        "substring" => raw().like(format!("%{}%", text())),
         "in" => {
             let l = list(v);
             if l.is_empty() {
@@ -596,7 +671,12 @@ fn operator(
             };
             // Sequelize: `contains` / `contained` take an `ARRAY[...]`; the
             // range operators a range literal (an untyped string)
+            let regex = matches!(op, "regexp" | "notRegexp" | "iRegexp" | "notIRegexp");
             let rhs = match (op, v) {
+                // a pattern is text, whatever the column
+                _ if regex => self::json_to_expr(v),
+                // a JSON column: `jsonb @> jsonb`, the value as given
+                ("contains" | "contained", _) if bind.jsonb => json_to_expr(v),
                 ("contains" | "contained", Value::Array(items)) => {
                     // inlined, as Sequelize does (`ARRAY['a']`); sea-query
                     // would read a bracketed placeholder as a quoted name
@@ -624,7 +704,8 @@ fn operator(
                 }
                 (_, other) => json_to_expr(other),
             };
-            custom(cx.backend, format!("$1 {sql_op} $2"), [c(), rhs])
+            let lhs = if regex { raw() } else { c() };
+            custom(cx.backend, format!("$1 {sql_op} $2"), [lhs, rhs])
         }
         other => return Err(Error::msg(format!("unknown operator `{other}`"))),
     };

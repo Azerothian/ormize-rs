@@ -177,10 +177,12 @@ pub fn to_db_value(t: &ColumnType, v: &Value) -> Result<DbValue, OrmError> {
         ColumnType::Date => DbValue::ChronoDate(if null {
             None
         } else {
-            Some(
-                chrono::NaiveDate::parse_from_str(&text().ok_or_else(|| bad(t, v))?, "%Y-%m-%d")
-                    .map_err(|_| bad(t, v))?,
-            )
+            Some(parse_date(&text().ok_or_else(|| bad(t, v))?).ok_or_else(|| bad(t, v))?)
+        }),
+        ColumnType::Time => DbValue::ChronoTime(if null {
+            None
+        } else {
+            Some(parse_time(&text().ok_or_else(|| bad(t, v))?).ok_or_else(|| bad(t, v))?)
         }),
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob => {
             DbValue::Bytes(text().map(|s| s.into_bytes()))
@@ -219,6 +221,90 @@ pub fn parse_datetime(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .ok()
         .and_then(|d| d.and_hms_opt(0, 0, 0))
         .map(|d| d.and_utc())
+}
+
+/// A `DATEONLY` value: `2024-02-29`, or the date part of a date-time
+/// (`2024-02-29T10:00:00Z`, as written).
+pub fn parse_date(s: &str) -> Option<chrono::NaiveDate> {
+    use chrono::NaiveDate;
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok().or_else(|| {
+        let (d, rest) = (s.get(..10)?, s.get(10..)?);
+        if !rest.starts_with(['T', ' ']) {
+            return None;
+        }
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
+    })
+}
+
+/// A `TIME` value: `09:30`, `09:30:00` or `09:30:00.250`.
+pub fn parse_time(s: &str) -> Option<chrono::NaiveTime> {
+    use chrono::NaiveTime;
+    NaiveTime::parse_from_str(s, "%H:%M:%S%.f")
+        .or_else(|_| NaiveTime::parse_from_str(s, "%H:%M"))
+        .ok()
+}
+
+/// The other spellings of a date-time value (or of a typed `NULL`): SeaORM
+/// maps a timestamp column to one of several chrono types
+/// (`DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal`, `DateTime`)
+/// and its `ActiveModel` only takes the variant of the field's own type, so
+/// the entity tries these in turn. A time-zone-aware value is the same
+/// instant in UTC; a naive one is read as UTC.
+pub fn flavours(v: &DbValue) -> Vec<DbValue> {
+    use chrono::{FixedOffset, Local, NaiveDateTime, Utc};
+    let instant: Option<Option<chrono::DateTime<Utc>>> = match v {
+        DbValue::ChronoDateTimeUtc(d) => Some(*d),
+        DbValue::ChronoDateTime(d) => Some(d.map(|d: NaiveDateTime| d.and_utc())),
+        DbValue::ChronoDateTimeWithTimeZone(d) => Some(d.map(|d| d.to_utc())),
+        DbValue::ChronoDateTimeLocal(d) => Some(d.map(|d| d.to_utc())),
+        _ => None,
+    };
+    if let Some(d) = instant {
+        let utc = FixedOffset::east_opt(0).expect("UTC");
+        return vec![
+            DbValue::ChronoDateTimeWithTimeZone(d.map(|d| d.with_timezone(&utc))),
+            DbValue::ChronoDateTimeUtc(d),
+            DbValue::ChronoDateTime(d.map(|d| d.naive_utc())),
+            DbValue::ChronoDateTimeLocal(d.map(|d| d.with_timezone(&Local))),
+        ]
+        .into_iter()
+        .filter(|x| x != v)
+        .collect();
+    }
+    if crate::adapter::is_null(v) {
+        // a `NULL` of one type is not a `NULL` of another to SeaORM
+        return [
+            ColumnType::Boolean,
+            ColumnType::TinyInteger,
+            ColumnType::SmallInteger,
+            ColumnType::Integer,
+            ColumnType::BigInteger,
+            ColumnType::TinyUnsigned,
+            ColumnType::SmallUnsigned,
+            ColumnType::Unsigned,
+            ColumnType::BigUnsigned,
+            ColumnType::Float,
+            ColumnType::Double,
+            ColumnType::Decimal(None),
+            ColumnType::Json,
+            ColumnType::Uuid,
+            ColumnType::DateTime,
+            ColumnType::TimestampWithTimeZone,
+            ColumnType::Date,
+            ColumnType::Time,
+            ColumnType::Blob,
+            ColumnType::Text,
+        ]
+        .iter()
+        .map(null_of)
+        .chain([
+            DbValue::ChronoDateTimeWithTimeZone(None),
+            DbValue::ChronoDateTimeLocal(None),
+        ])
+        .filter(|x| x != v)
+        .collect();
+    }
+    vec![]
 }
 
 /// `Date#toISOString()`.

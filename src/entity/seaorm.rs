@@ -174,10 +174,7 @@ where
             let mut am = <E::ActiveModel as ActiveModelTrait>::default();
             for (col, v) in values {
                 let c = Self::column(&col)?;
-                am.set(
-                    c,
-                    crate::convert::to_db_value(c.def().get_column_type(), &v)?,
-                );
+                set_column(&mut am, c, &v)?;
             }
             let r = SeaRef::of(db.for_writes()).await?;
             let model = with_sea!(r, |c| am.insert(c).await)?;
@@ -228,6 +225,33 @@ where
     fn create_table(&self, backend: Backend) -> sea_orm::sea_query::TableCreateStatement {
         Schema::new(backend.into()).create_table_from_entity(E::default())
     }
+}
+
+/// Set one column of an `ActiveModel` from JSON. The column type alone does
+/// not say which Rust type the field is (a `timestamptz` column is a
+/// `DateTimeWithTimeZone`, a `DateTimeUtc` or a `DateTimeLocal`), and
+/// SeaORM's `ActiveModel::set` panics on any other variant: the value's
+/// other spellings ([`crate::convert::flavours`]) are tried in turn, and a
+/// value none of them fit is an error, never a panic.
+fn set_column<A: ActiveModelTrait>(
+    am: &mut A,
+    c: <A::Entity as EntityTrait>::Column,
+    v: &Value,
+) -> Result<(), OrmError> {
+    let value = crate::convert::to_db_value(c.def().get_column_type(), v)?;
+    let first = match am.try_set(c, value.clone()) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    for alt in crate::convert::flavours(&value) {
+        if am.try_set(c, alt).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(OrmError::msg(format!(
+        "cannot store {v} in column `{}`: {first}",
+        c.as_str()
+    )))
 }
 
 /// A model as JSON, keyed by column name.

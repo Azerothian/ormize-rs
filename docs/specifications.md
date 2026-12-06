@@ -434,6 +434,15 @@ Rust-first models: `describe::<E>("Name")` returns a `ModelBuilder<E>`;
   exception: SeaORM cannot read or write the column as GeoJSON, so its
   operations run as a `TableEntity` over the entity's columns (§5.5), on
   any adapter.
+- A create sets each column with `ActiveModel::try_set`, never `set` (which
+  panics on a value of the wrong variant). A column type does not say which
+  Rust type the field is (`timestamptz` is `DateTimeWithTimeZone`,
+  `DateTimeUtc` or `DateTimeLocal`; `timestamp` is `DateTime`), so when
+  `to_db_value`'s value is refused its other spellings are tried
+  (`convert::flavours`: the same instant as each chrono type, written in
+  UTC; a typed `NULL` as every other type's `NULL`). A value none of them fit
+  fails with `cannot store <v> in column `<c>`: <SeaORM's error>`. Updates
+  bind the value directly (`UPDATE ... SET`), which needs no field type.
 
 ### 5.5 `TableEntity`: models from metadata
 
@@ -478,8 +487,12 @@ the keys they reference, plus its timestamps).
   `GEOMETRY` (§6.1).
 - `to_db_value(ty, &Value)`: JSON to a typed sea-query value. Integers accept
   numbers and numeric strings, booleans accept bools and integers, decimals
-  parse their text, date-times use `parse_datetime`. A value that cannot be
-  stored fails with `cannot store <v> in a <ty> column`.
+  parse their text, date-times use `parse_datetime` (`DateTime` /
+  `Timestamp` → a naive UTC date-time, `TimestampWithTimeZone` → a UTC
+  instant), dates `parse_date` (`YYYY-MM-DD`, or the date part of a
+  date-time), times `parse_time` (`HH:MM`, `HH:MM:SS[.f]`), UUIDs their
+  text. A value that cannot be stored fails with `cannot store <v> in a <ty>
+  column`.
 - `from_db_value(sea_query::Value) -> Value`: what Sequelize would hand
   gqlize. Date-times become `toISOString()` text (millisecond precision,
   `Z`), dates `YYYY-MM-DD`, times `HH:MM:SS`, decimals text with their scale,
@@ -591,6 +604,22 @@ Values are typed for their column first: on an integer column a numeric
 string becomes a number and a non-numeric string is inlined as a quoted SQL
 literal (so the database reports it); on `DECIMAL` / `FLOAT` / `REAL` /
 `DOUBLE` a string is inlined as a quoted literal.
+
+On a date-time, date, time, UUID or JSON column (the column's real type:
+the entity's column type when there is one, else `column_type` of the
+field's data type) every compared value (`eq`, `ne`, `is`, `not`, `gt`,
+`gte`, `lt`, `lte`, each `in` / `notIn` item, both `between` /
+`notBetween` bounds) is bound as that column's type, converted by
+`to_db_value` as a write would convert it: Postgres has no `timestamptz <
+text`, `uuid = text` or `jsonb = text`, and SQLite keeps a UUID as a blob.
+A `timestamptz` value compares as an instant (any offset in the input is
+honoured; a naive value is UTC), never through the session's `TimeZone`. A
+value that does not convert is inlined as a quoted literal, so the
+database reports it (`invalid input syntax for type ...`). On Postgres a
+JSON column compares as `jsonb` (`CAST(col AS jsonb) = CAST($1 AS jsonb)`:
+`json` has no `=`), and `contains` / `contained` on it bind the whole value
+as `jsonb`. The text operators (`like`, `startsWith`, ..., the regex
+operators) take the value as text, whatever the column.
 
 ### 7.2 Operators
 
