@@ -105,10 +105,10 @@ Re-exports at the crate root: `Definition`, `DefinitionError`, `Registry`,
 | Feature | Default | Effect |
 | --- | --- | --- |
 | `sea-orm` | yes | The SeaORM adapter (`adapter::sea_orm`) and SeaORM entity description (`entity::model`, `Models`). |
-| `diesel` | no | The Diesel adapter (`adapter::diesel`) over an r2d2 pool; pulls in `tokio/rt` and `bigdecimal`. |
-| `sqlite` | yes | SQLite drivers for whichever adapters are on. |
-| `postgres` | no | Postgres drivers (`sqlx-postgres` with rustls for SeaORM, `diesel/postgres`). |
-| `mysql` | no | MySQL drivers. |
+| `diesel` | no | The Diesel adapter (`adapter::diesel`) over `diesel-async` + `deadpool`; pulls in `tokio/rt` and `bigdecimal`. |
+| `sqlite` | yes | SQLite drivers for whichever adapters are on (`sqlx-sqlite`, `diesel-async/sqlite`). |
+| `postgres` | no | Postgres drivers (`sqlx-postgres` with rustls for SeaORM, `diesel-async/postgres` over `tokio-postgres`). |
+| `mysql` | no | MySQL drivers (`sqlx-mysql` with rustls for SeaORM, `diesel-async/mysql` over `mysql_async`). |
 
 `adapter::diesel` refuses to compile (`compile_error!`) without at least one
 of `sqlite`, `postgres`, `mysql`. sea-query is always built with all three
@@ -207,18 +207,23 @@ Rules every adapter follows:
 
 ### 3.4 Diesel (`adapter::diesel`, feature `diesel`)
 
-- `connect::<C: DieselConn>(url) -> Result<Pool, OrmError>` builds an r2d2
-  pool whose connection customizer runs `DieselConn::on_connect` (SQLite
-  turns foreign keys on, as sqlx does). `DieselPool::new(pool)` wraps a pool
-  built elsewhere (the caller then owns `on_connect`).
-- Diesel is synchronous: every statement runs on a `spawn_blocking` thread,
-  so a tokio runtime is required.
-- A `DieselTxn` keeps one pooled connection behind a `std::sync::Mutex`; the
-  lock is only taken inside the blocking closure, never across an `.await`.
-  Nested transactions are savepoints (Diesel's `TransactionManager`).
-  Dropping an uncommitted `DieselTxn` rolls it back **synchronously** in
-  `Drop`, so the savepoint is gone before the enclosing transaction runs its
-  next statement; a failing rollback is logged with `tracing::warn!`.
+- `connect::<C: DieselConn>(url).await -> Result<Pool, OrmError>` builds a
+  `diesel-async` + `deadpool` pool configured with `manager_config::<C>()` so
+  `DieselConn::on_connect` runs on every new connection (SQLite turns foreign
+  keys and `busy_timeout` on, as sqlx does), and verifies connectivity by
+  checking out one connection. `DieselPool::new(pool)` / `pool(pool)` wraps a
+  pool built elsewhere (the caller then owns `on_connect`).
+- Postgres (`AsyncPgConnection`) and MySQL (`AsyncMysqlConnection`) run
+  natively async on Tokio without blocking threads; SQLite
+  (`AsyncSqliteConnection` = `SyncConnectionWrapper<SqliteConnection>`) runs
+  through `diesel-async`'s sync wrapper.
+- A `DieselTxn` keeps one pooled connection behind a `tokio::sync::Mutex`
+  shared across nested savepoints (Diesel's `TransactionManager`). Dropping an
+  uncommitted savepoint records a pending rollback that runs before the
+  enclosing transaction's next operation; dropping an uncommitted top-level
+  transaction rolls it back asynchronously before returning the connection to
+  the pool (or detaches/closes the connection if rollback fails or no Tokio
+  runtime is active), logging a failing rollback with `tracing::warn!`.
 - `diesel::model::<T>(name) -> Definition` (`src/adapter/diesel/describe.rs`)
   describes a Diesel `table!` with a single-column primary key as a gqlize
   definition: each column becomes a field named in camelCase (`item_id` →
@@ -1524,11 +1529,10 @@ excluded.
   `MutationPlugin`, `CacheStore`, `KeyTranslator`, `CsvRows` and every
   closure type are `Send + Sync`; adapter futures are `Send`.
 - **No lock across `.await`.** `clippy::await_holding_lock` is denied.
-  `std::sync::Mutex` guards (cache state, batches, Diesel transactions,
-  `ScopeCx::after_commit` / `trace`) are released before any await; poisoned
-  locks are recovered (`into_inner`) rather than panicking, except a Diesel
-  transaction's connection, which reports `the transaction's connection is
-  poisoned`.
+  `std::sync::Mutex` guards (cache state, batches, `ScopeCx::after_commit` /
+  `trace`) are released before any await; poisoned locks are recovered
+  (`into_inner`) rather than panicking. SeaORM and `diesel-async`
+  transactions use Tokio async locks (`RwLock` / `Mutex`).
 - **Atomic entries.** Each mutation entry, each CSV upload and each import
   is one transaction (or savepoint); a failure rolls back exactly that unit.
 - **Scope is re-checked.** Every root create / update / restore and every

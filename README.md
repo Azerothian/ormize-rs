@@ -6,9 +6,10 @@ GraphQL-free model layer, over a pluggable database adapter:
 
 - **Adapters.** Every statement is built with sea-query and run by an
   adapter (`ormize::adapter::Connection`): `adapter::sea_orm::pool(conn)`
-  (feature `sea-orm`, default) or `adapter::diesel::connect::<C>(url)`
-  (feature `diesel`, an r2d2 pool driven on `spawn_blocking`). Transactions
-  nest as savepoints on both.
+  (feature `sea-orm`, default) or `adapter::diesel::connect::<C>(url).await`
+  (feature `diesel`, a `diesel-async` + `deadpool` pool running Postgres and
+  MySQL natively async on Tokio, and SQLite via `SyncConnectionWrapper`).
+  Transactions nest as savepoints on both.
 - **Read replicas.** `adapter::replicas::ReadReplicas::new(primary,
   replicas)` sends each `SELECT` outside a transaction to the next replica
   (round robin) and everything else, transactions included, to the primary,

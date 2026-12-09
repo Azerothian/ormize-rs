@@ -45,8 +45,11 @@ pub async fn sqlite_pool(path: &Path) -> Pool {
 /// A pool on the SQLite file at `path`.
 #[cfg(all(not(feature = "sea-orm"), feature = "diesel"))]
 pub async fn sqlite_pool(path: &Path) -> Pool {
-    ormize::adapter::diesel::connect::<diesel::SqliteConnection>(&path.display().to_string())
-        .expect("connect")
+    ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncSqliteConnection>(
+        &path.display().to_string(),
+    )
+    .await
+    .expect("connect")
 }
 
 /// Every model's table, and every plain join table, on `pool`.

@@ -52,15 +52,8 @@ async fn create(registry: &Registry, conn: &dyn ormize::adapter::Connection, tex
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_go_to_the_replica_writes_and_transactions_to_the_primary() {
+async fn verify_replicas(primary: Pool, replica: Pool) {
     let registry = registry();
-    let (primary_db, replica_db) = (
-        common::TempDb::new("primary"),
-        common::TempDb::new("replica"),
-    );
-    let primary = common::sqlite_pool(&primary_db.0).await;
-    let replica = common::sqlite_pool(&replica_db.0).await;
     common::create_tables(&registry, &primary).await;
     common::create_tables(&registry, &replica).await;
     // a row only the replica has
@@ -117,4 +110,37 @@ async fn reads_go_to_the_replica_writes_and_transactions_to_the_primary() {
     // with no replicas, reads go to the primary
     let alone: Pool = ReadReplicas::new(primary.clone(), vec![]);
     assert_eq!(texts(&registry, &*alone).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_go_to_the_replica_writes_and_transactions_to_the_primary() {
+    let (primary_db, replica_db) = (
+        common::TempDb::new("primary"),
+        common::TempDb::new("replica"),
+    );
+    let primary = common::sqlite_pool(&primary_db.0).await;
+    let replica = common::sqlite_pool(&replica_db.0).await;
+    verify_replicas(primary, replica).await;
+}
+
+#[cfg(feature = "diesel")]
+#[tokio::test(flavor = "multi_thread")]
+async fn diesel_read_replicas() {
+    let (primary_db, replica_db) = (
+        common::TempDb::new("diesel-primary"),
+        common::TempDb::new("diesel-replica"),
+    );
+    let primary =
+        ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncSqliteConnection>(
+            &primary_db.0.display().to_string(),
+        )
+        .await
+        .expect("connect primary");
+    let replica =
+        ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncSqliteConnection>(
+            &replica_db.0.display().to_string(),
+        )
+        .await
+        .expect("connect replica");
+    verify_replicas(primary, replica).await;
 }

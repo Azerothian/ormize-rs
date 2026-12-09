@@ -416,7 +416,26 @@ async fn scenario(pool: Pool) -> Vec<Value> {
             .await
             .expect("insert");
     }
+    // deeply nested dropped savepoints: both rolled back before outer commits
+    {
+        let mid = outer.begin().await.expect("savepoint");
+        mid.execute(insert_tag(backend, "dropped-mid"))
+            .await
+            .expect("insert");
+        let deep = mid.begin().await.expect("nested savepoint");
+        deep.execute(insert_tag(backend, "dropped-deep"))
+            .await
+            .expect("insert");
+    }
     outer.commit().await.expect("commit");
+    // top-level transaction dropped uncommitted: rolled back cleanly
+    {
+        let abandoned = pool.begin().await.expect("begin abandoned");
+        abandoned
+            .execute(insert_tag(backend, "abandoned"))
+            .await
+            .expect("insert");
+    }
     let tags = reader
         .list(
             &*pool,
@@ -466,9 +485,12 @@ async fn sea_orm_pool(path: &std::path::Path) -> Pool {
 }
 
 #[cfg(feature = "diesel")]
-fn diesel_pool(path: &std::path::Path) -> Pool {
-    ormize::adapter::diesel::connect::<diesel::SqliteConnection>(&path.display().to_string())
-        .expect("connect")
+async fn diesel_pool(path: &std::path::Path) -> Pool {
+    ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncSqliteConnection>(
+        &path.display().to_string(),
+    )
+    .await
+    .expect("connect")
 }
 
 #[cfg(feature = "sea-orm")]
@@ -491,7 +513,7 @@ async fn sea_orm_adapter() {
 #[tokio::test(flavor = "multi_thread")]
 async fn diesel_adapter() {
     let path = temp_db("diesel");
-    let seen = scenario(diesel_pool(&path)).await;
+    let seen = scenario(diesel_pool(&path).await).await;
     assert_eq!(seen[1][0]["price"], json!(12.5));
     let _ = std::fs::remove_file(path);
 }
@@ -509,9 +531,12 @@ async fn adapters_agree_on_postgres() {
         sea_orm::Database::connect(a).await.expect("connect"),
     ))
     .await;
-    let diesel =
-        scenario(ormize::adapter::diesel::connect::<diesel::PgConnection>(&b).expect("connect"))
-            .await;
+    let diesel = scenario(
+        ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncPgConnection>(&b)
+            .await
+            .expect("connect"),
+    )
+    .await;
     for (i, (x, y)) in sea.iter().zip(&diesel).enumerate() {
         assert_eq!(x, y, "step {i}: SeaORM and Diesel disagree on Postgres");
     }
@@ -521,6 +546,81 @@ async fn adapters_agree_on_postgres() {
         "Postgres DECIMAL as `pg` reads it"
     );
     assert_eq!(sea[1][0]["meta"], json!({ "watts": 40 }));
+}
+
+/// `ORMIZE_PG_B`: verify RLS `SET LOCAL ROLE` / `set_config` on the async
+/// Diesel Postgres adapter (skipped without it).
+#[cfg(all(feature = "diesel", feature = "postgres"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn diesel_rls_transaction_on_postgres() {
+    let Ok(b) = std::env::var("ORMIZE_PG_B") else {
+        eprintln!("ORMIZE_PG_B unset: skipped");
+        return;
+    };
+    let pool = ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncPgConnection>(&b)
+        .await
+        .expect("connect");
+    pool.execute(Stmt::raw(
+        "DO $$ BEGIN CREATE ROLE ormize_rls_test; EXCEPTION WHEN duplicate_object THEN NULL; END $$",
+    ))
+    .await
+    .expect("create role");
+    let cfg = ormize::rls::runtime::RlsConfig {
+        role: std::sync::Arc::new(|_| Some("ormize_rls_test".into())),
+        settings: std::sync::Arc::new(|ctx| {
+            vec![("app.tenant_id".into(), ctx["tenant"].clone().into())]
+        }),
+        soft_delete_flag: Some("app.allow_soft_delete".into()),
+    };
+    let txn = cfg
+        .begin(&*pool, &json!({ "tenant": "acme" }))
+        .await
+        .expect("rls begin");
+    let rows = txn
+        .query(
+            Stmt::raw(
+                "SELECT current_user::text AS u, current_setting('app.tenant_id', true) AS v",
+            ),
+            &[
+                ormize::adapter::ColumnSpec::new("u", sea_query::ColumnType::Text),
+                ormize::adapter::ColumnSpec::new("v", sea_query::ColumnType::Text),
+            ],
+        )
+        .await
+        .expect("read role and setting");
+    assert_eq!(
+        rows[0][0],
+        sea_query::Value::String(Some("ormize_rls_test".into()))
+    );
+    assert_eq!(rows[0][1], sea_query::Value::String(Some("acme".into())));
+    txn.commit().await.expect("commit");
+    // transaction-scoped: gone after commit
+    let rows = pool
+        .query(
+            Stmt::raw(
+                "SELECT current_user::text AS u, current_setting('app.tenant_id', true) AS v",
+            ),
+            &[
+                ormize::adapter::ColumnSpec::new("u", sea_query::ColumnType::Text),
+                ormize::adapter::ColumnSpec::new("v", sea_query::ColumnType::Text),
+            ],
+        )
+        .await
+        .expect("read setting outside txn");
+    assert_ne!(
+        rows[0][0],
+        sea_query::Value::String(Some("ormize_rls_test".into()))
+    );
+    let cleared = match &rows[0][1] {
+        sea_query::Value::String(None) => true,
+        sea_query::Value::String(Some(s)) => s.is_empty(),
+        _ => false,
+    };
+    assert!(
+        cleared,
+        "expected empty/null setting outside txn, got {:?}",
+        rows[0][1]
+    );
 }
 
 /// `ORMIZE_MYSQL_A` / `ORMIZE_MYSQL_B`: two empty MySQL databases (skipped
@@ -539,9 +639,12 @@ async fn adapters_agree_on_mysql() {
         sea_orm::Database::connect(a).await.expect("connect"),
     ))
     .await;
-    let diesel =
-        scenario(ormize::adapter::diesel::connect::<diesel::MysqlConnection>(&b).expect("connect"))
-            .await;
+    let diesel = scenario(
+        ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncMysqlConnection>(&b)
+            .await
+            .expect("connect"),
+    )
+    .await;
     for (i, (x, y)) in sea.iter().zip(&diesel).enumerate() {
         assert_eq!(x, y, "step {i}: SeaORM and Diesel disagree on MySQL");
     }
@@ -557,7 +660,7 @@ async fn adapters_agree_on_mysql() {
 async fn adapters_agree() {
     let (a, b) = (temp_db("agree-sea"), temp_db("agree-diesel"));
     let sea = scenario(sea_orm_pool(&a).await).await;
-    let diesel = scenario(diesel_pool(&b)).await;
+    let diesel = scenario(diesel_pool(&b).await).await;
     for (i, (x, y)) in sea.iter().zip(&diesel).enumerate() {
         assert_eq!(x, y, "step {i}: SeaORM and Diesel disagree");
     }
@@ -593,7 +696,7 @@ mod diesel_tables {
 
         let registry = Registry::new(vec![def]).expect("registry");
         let path = temp_db("diesel-table");
-        let pool = diesel_pool(&path);
+        let pool = diesel_pool(&path).await;
         pool.execute(Stmt::raw(
             "CREATE TABLE shop_items (id INTEGER PRIMARY KEY AUTOINCREMENT, item_name TEXT NOT NULL, \
              price DOUBLE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
@@ -770,7 +873,7 @@ mod sea_orm_entities {
     async fn an_entity_on_another_adapter_is_refused() {
         let registry = registry();
         let path = temp_db("sea-entity-diesel");
-        let pool = diesel_pool(&path);
+        let pool = diesel_pool(&path).await;
         let err = Reader::new(&registry, pool.backend())
             .list(&*pool, "Widget", &ListQuery::default())
             .await

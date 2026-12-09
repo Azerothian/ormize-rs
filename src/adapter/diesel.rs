@@ -1,28 +1,37 @@
-//! The Diesel adapter: statements run on an r2d2 pool of Diesel
-//! connections (`SqliteConnection`, `PgConnection`, `MysqlConnection`).
+//! The Diesel adapter: statements run natively async through `diesel-async`
+//! on a `deadpool` pool (`AsyncPgConnection`, `AsyncMysqlConnection`, or
+//! `AsyncSqliteConnection` via `SyncConnectionWrapper<SqliteConnection>`).
 //!
 //! ```ignore
-//! let pool = ormize::adapter::diesel::connect::<diesel::SqliteConnection>("app.db")?;
+//! let pool = ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncPgConnection>(url).await?;
 //! ```
 //!
-//! Diesel is synchronous: every statement runs on a `spawn_blocking` thread,
-//! so a Tokio runtime is required. A transaction keeps its pooled connection
-//! until it commits, rolls back or is dropped; dropping it uncommitted rolls
-//! it back on the spot (a short blocking call). Nested transactions are
-//! savepoints (Diesel's `AnsiTransactionManager`).
+//! Postgres and MySQL run natively async on Tokio without blocking threads;
+//! SQLite uses `diesel-async`'s `SyncConnectionWrapper` around
+//! `diesel::SqliteConnection`. A transaction keeps its pooled connection until
+//! it commits, rolls back or is dropped. Nested transactions are savepoints
+//! (Diesel's `AnsiTransactionManager`). Dropping an uncommitted savepoint
+//! records a pending rollback that runs before the enclosing transaction's
+//! next operation; dropping an uncommitted top-level transaction rolls it back
+//! asynchronously before returning the connection to the pool (or closes it if
+//! no Tokio runtime is active).
 //!
 //! Models come from gqlize [`crate::Definition`]s or from Diesel `table!`s
 //! ([`model`]); they run through [`crate::table::TableEntity`].
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
-use ::diesel::connection::TransactionManager;
-use ::diesel::r2d2::{ConnectionManager, CustomizeConnection, PooledConnection, R2D2Connection};
 use ::diesel::result::Error as DieselError;
 use ::diesel::QueryResult;
+use ::diesel_async::pooled_connection::deadpool::{Object as Pooled, Pool as AsyncPool};
+use ::diesel_async::pooled_connection::{
+    AsyncDieselConnectionManager, ManagerConfig, PoolableConnection,
+};
+use ::diesel_async::TransactionManager;
 use sea_query::Value as SqlValue;
+use tokio::sync::Mutex;
 
 use super::{coerce, Backend, BoxFut, ColumnSpec, Connection, ExecResult, Stmt, Transaction};
 use crate::OrmError;
@@ -33,24 +42,37 @@ compile_error!("the diesel adapter needs one of the `sqlite`, `postgres` or `mys
 mod describe;
 pub use describe::{model, DieselColumn, DieselColumns, DieselType};
 
+#[cfg(feature = "mysql")]
+pub use ::diesel_async::AsyncMysqlConnection;
+#[cfg(feature = "postgres")]
+pub use ::diesel_async::AsyncPgConnection;
+#[cfg(feature = "sqlite")]
+pub type AsyncSqliteConnection =
+    ::diesel_async::sync_connection_wrapper::SyncConnectionWrapper<::diesel::SqliteConnection>;
+
 /// One result row: `(column name, value as the driver decoded it)`.
 #[derive(Debug, Clone, Default)]
 pub struct DynRow(pub Vec<(String, SqlValue)>);
 
-/// A Diesel connection type ormize can drive.
-pub trait DieselConn: ::diesel::Connection + R2D2Connection + Send + 'static {
+/// A `diesel-async` connection type ormize can drive.
+pub trait DieselConn: PoolableConnection + Send + 'static
+where
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, Self, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<Self::Backend>,
+{
     const BACKEND: Backend;
     /// Run a statement that returns rows.
-    fn run_query(&mut self, stmt: Stmt) -> QueryResult<Vec<DynRow>>;
+    fn run_query(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<Vec<DynRow>>>;
     /// Run a statement for its effect; rows affected.
-    fn run_execute(&mut self, stmt: Stmt) -> QueryResult<usize>;
+    fn run_execute(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<usize>>;
     /// The id the last `INSERT` generated (0 when the database has no such
     /// notion: Postgres uses `RETURNING`).
-    fn last_insert_id(&mut self) -> QueryResult<u64>;
+    fn last_insert_id(&mut self) -> BoxFut<'_, QueryResult<u64>>;
     /// Settings every new connection gets (SQLite turns foreign keys on, as
     /// sqlx does).
-    fn on_connect(&mut self) -> QueryResult<()> {
-        Ok(())
+    fn on_connect(&mut self) -> BoxFut<'_, QueryResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -60,17 +82,6 @@ fn diesel_err(e: DieselError) -> OrmError {
         _ => None,
     };
     super::db_error(&e.to_string(), db)
-}
-
-/// Blocking work on a `spawn_blocking` thread.
-async fn blocking<T, F>(f: F) -> Result<T, OrmError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, OrmError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| OrmError::msg(format!("database task failed: {e}")))?
 }
 
 /// The requested columns of each row, by name, coerced to their types.
@@ -105,11 +116,17 @@ fn is_insert(sql: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("insert"))
 }
 
-fn run_execute<C: DieselConn>(c: &mut C, stmt: Stmt) -> Result<ExecResult, OrmError> {
+async fn run_execute<C>(c: &mut C, stmt: Stmt) -> Result<ExecResult, OrmError>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
     let insert = is_insert(&stmt.sql);
-    let n = c.run_execute(stmt).map_err(diesel_err)?;
+    let n = c.run_execute(stmt).await.map_err(diesel_err)?;
     let last_insert_id = if insert && n > 0 && C::BACKEND != Backend::Postgres {
-        c.last_insert_id().map_err(diesel_err)?
+        c.last_insert_id().await.map_err(diesel_err)?
     } else {
         0
     };
@@ -119,24 +136,47 @@ fn run_execute<C: DieselConn>(c: &mut C, stmt: Stmt) -> Result<ExecResult, OrmEr
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct OnConnect;
-
-impl<C: DieselConn> CustomizeConnection<C, ::diesel::r2d2::Error> for OnConnect {
-    fn on_acquire(&self, conn: &mut C) -> Result<(), ::diesel::r2d2::Error> {
-        conn.on_connect().map_err(::diesel::r2d2::Error::QueryError)
-    }
+/// A `diesel-async` [`ManagerConfig`] that runs [`DieselConn::on_connect`] on
+/// every newly established connection.
+pub fn manager_config<C>() -> ManagerConfig<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    let mut config = ManagerConfig::<C>::default();
+    config.custom_setup = Box::new(|url| {
+        let url = url.to_string();
+        Box::pin(async move {
+            let mut conn = C::establish(&url).await?;
+            conn.on_connect()
+                .await
+                .map_err(|e| ::diesel::ConnectionError::BadConnection(e.to_string()))?;
+            Ok(conn)
+        })
+    });
+    config
 }
 
-type R2d2Pool<C> = ::diesel::r2d2::Pool<ConnectionManager<C>>;
-type Pooled<C> = PooledConnection<ConnectionManager<C>>;
-
-/// A Diesel r2d2 pool as an ormize [`Connection`].
-pub struct DieselPool<C: DieselConn> {
-    pool: R2d2Pool<C>,
+/// A `diesel-async` deadpool pool as an ormize [`Connection`].
+pub struct DieselPool<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    pool: AsyncPool<C>,
 }
 
-impl<C: DieselConn> Clone for DieselPool<C> {
+impl<C> Clone for DieselPool<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
     fn clone(&self) -> Self {
         DieselPool {
             pool: self.pool.clone(),
@@ -144,33 +184,71 @@ impl<C: DieselConn> Clone for DieselPool<C> {
     }
 }
 
-impl<C: DieselConn> DieselPool<C> {
-    /// Wrap a pool you built. Give it [`DieselConn::on_connect`] yourself
-    /// (SQLite foreign keys), or use [`connect`].
-    pub fn new(pool: R2d2Pool<C>) -> Self {
+impl<C> DieselPool<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    /// Wrap a pool you built. Give it [`manager_config`] (or run
+    /// [`DieselConn::on_connect`] yourself for SQLite foreign keys), or use
+    /// [`connect`].
+    pub fn new(pool: AsyncPool<C>) -> Self {
         DieselPool { pool }
     }
 
-    pub fn pool(&self) -> &R2d2Pool<C> {
+    pub fn pool(&self) -> &AsyncPool<C> {
         &self.pool
     }
 }
 
-/// An ormize [`super::Pool`] over a new Diesel r2d2 pool for `url`.
-pub fn connect<C: DieselConn>(url: &str) -> Result<super::Pool, OrmError> {
-    let pool = ::diesel::r2d2::Pool::builder()
-        .connection_customizer(Box::new(OnConnect))
-        .build(ConnectionManager::<C>::new(url))
+/// An ormize [`super::Pool`] over an existing `diesel-async` deadpool pool.
+pub fn pool<C>(pool: AsyncPool<C>) -> super::Pool
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    Arc::new(DieselPool::new(pool))
+}
+
+/// An ormize [`super::Pool`] over a new `diesel-async` deadpool pool for `url`.
+pub async fn connect<C>(url: &str) -> Result<super::Pool, OrmError>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    let manager = AsyncDieselConnectionManager::<C>::new_with_config(url, manager_config::<C>());
+    let pool = AsyncPool::builder(manager)
+        .build()
         .map_err(|e| OrmError::msg(format!("cannot open a database pool: {e}")))?;
+    let _ = checkout(&pool).await?;
     Ok(Arc::new(DieselPool::new(pool)))
 }
 
-fn checkout<C: DieselConn>(pool: &R2d2Pool<C>) -> Result<Pooled<C>, OrmError> {
+async fn checkout<C>(pool: &AsyncPool<C>) -> Result<Pooled<C>, OrmError>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
     pool.get()
+        .await
         .map_err(|e| OrmError::msg(format!("cannot get a database connection: {e}")))
 }
 
-impl<C: DieselConn> Connection for DieselPool<C> {
+impl<C> Connection for DieselPool<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
     fn backend(&self) -> Backend {
         C::BACKEND
     }
@@ -180,33 +258,31 @@ impl<C: DieselConn> Connection for DieselPool<C> {
         stmt: Stmt,
         columns: &'a [ColumnSpec],
     ) -> BoxFut<'a, Result<Vec<Vec<SqlValue>>, OrmError>> {
-        let pool = self.pool.clone();
         Box::pin(async move {
-            let rows = blocking(move || {
-                let mut c = checkout(&pool)?;
-                c.run_query(stmt).map_err(diesel_err)
-            })
-            .await?;
+            let mut conn = checkout(&self.pool).await?;
+            let rows = conn.run_query(stmt).await.map_err(diesel_err)?;
             Ok(shape(rows, columns))
         })
     }
 
     fn execute<'a>(&'a self, stmt: Stmt) -> BoxFut<'a, Result<ExecResult, OrmError>> {
-        let pool = self.pool.clone();
-        Box::pin(blocking(move || run_execute(&mut *checkout(&pool)?, stmt)))
+        Box::pin(async move {
+            let mut conn = checkout(&self.pool).await?;
+            run_execute(&mut *conn, stmt).await
+        })
     }
 
     fn begin<'a>(&'a self) -> BoxFut<'a, Result<Box<dyn Transaction>, OrmError>> {
-        let pool = self.pool.clone();
         Box::pin(async move {
-            let conn = blocking(move || {
-                let mut c = checkout(&pool)?;
-                C::TransactionManager::begin_transaction(&mut *c).map_err(diesel_err)?;
-                Ok(c)
-            })
-            .await?;
+            let mut conn = checkout(&self.pool).await?;
+            C::TransactionManager::begin_transaction(&mut *conn)
+                .await
+                .map_err(diesel_err)?;
             Ok(Box::new(DieselTxn::<C> {
-                conn: Arc::new(Mutex::new(conn)),
+                shared: Some(Arc::new(TxnShared {
+                    conn: Mutex::new(conn),
+                    pending_rollbacks: AtomicUsize::new(0),
+                })),
                 done: AtomicBool::new(false),
             }) as Box<dyn Transaction>)
         })
@@ -225,35 +301,71 @@ impl<C: DieselConn> Connection for DieselPool<C> {
     }
 }
 
-/// An open Diesel transaction (or savepoint) on one pooled connection.
-pub struct DieselTxn<C: DieselConn> {
-    conn: Arc<Mutex<Pooled<C>>>,
+struct TxnShared<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    conn: Mutex<Pooled<C>>,
+    /// Uncommitted nested transactions dropped without `commit` / `rollback`.
+    pending_rollbacks: AtomicUsize,
+}
+
+/// An open `diesel-async` transaction (or savepoint) on one pooled connection.
+pub struct DieselTxn<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    shared: Option<Arc<TxnShared<C>>>,
     done: AtomicBool,
 }
 
-impl<C: DieselConn> DieselTxn<C> {
-    /// Run `f` on the transaction's connection, on a blocking thread. The
-    /// lock is taken and released there, never held across an `.await`.
-    async fn with<T, F>(&self, f: F) -> Result<T, OrmError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut C) -> Result<T, OrmError> + Send + 'static,
-    {
+impl<C> DieselTxn<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    fn shared(&self) -> Result<&Arc<TxnShared<C>>, OrmError> {
         if self.done.load(Ordering::SeqCst) {
             return Err(OrmError::msg("the transaction has already finished"));
         }
-        let conn = self.conn.clone();
-        blocking(move || {
-            let mut g = conn
-                .lock()
-                .map_err(|_| OrmError::msg("the transaction's connection is poisoned"))?;
-            f(&mut g)
-        })
-        .await
+        self.shared
+            .as_ref()
+            .ok_or_else(|| OrmError::msg("the transaction has already finished"))
+    }
+
+    async fn flush_rollbacks(shared: &TxnShared<C>, conn: &mut C) -> Result<(), OrmError> {
+        loop {
+            let pending = shared.pending_rollbacks.swap(0, Ordering::SeqCst);
+            if pending == 0 {
+                return Ok(());
+            }
+            for i in 0..pending {
+                if let Err(e) = C::TransactionManager::rollback_transaction(conn).await {
+                    shared
+                        .pending_rollbacks
+                        .fetch_add(pending - i, Ordering::SeqCst);
+                    return Err(diesel_err(e));
+                }
+            }
+        }
     }
 }
 
-impl<C: DieselConn> Connection for DieselTxn<C> {
+impl<C> Connection for DieselTxn<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
     fn in_transaction(&self) -> bool {
         true
     }
@@ -268,23 +380,42 @@ impl<C: DieselConn> Connection for DieselTxn<C> {
         columns: &'a [ColumnSpec],
     ) -> BoxFut<'a, Result<Vec<Vec<SqlValue>>, OrmError>> {
         Box::pin(async move {
-            let rows = self
-                .with(move |c| c.run_query(stmt).map_err(diesel_err))
-                .await?;
+            let shared = self.shared()?;
+            let mut conn = shared.conn.lock().await;
+            if self.done.load(Ordering::SeqCst) {
+                return Err(OrmError::msg("the transaction has already finished"));
+            }
+            Self::flush_rollbacks(shared, &mut *conn).await?;
+            let rows = conn.run_query(stmt).await.map_err(diesel_err)?;
             Ok(shape(rows, columns))
         })
     }
 
     fn execute<'a>(&'a self, stmt: Stmt) -> BoxFut<'a, Result<ExecResult, OrmError>> {
-        Box::pin(self.with(move |c| run_execute(c, stmt)))
+        Box::pin(async move {
+            let shared = self.shared()?;
+            let mut conn = shared.conn.lock().await;
+            if self.done.load(Ordering::SeqCst) {
+                return Err(OrmError::msg("the transaction has already finished"));
+            }
+            Self::flush_rollbacks(shared, &mut *conn).await?;
+            run_execute(&mut *conn, stmt).await
+        })
     }
 
     fn begin<'a>(&'a self) -> BoxFut<'a, Result<Box<dyn Transaction>, OrmError>> {
         Box::pin(async move {
-            self.with(|c| C::TransactionManager::begin_transaction(c).map_err(diesel_err))
-                .await?;
+            let shared = self.shared()?;
+            let mut conn = shared.conn.lock().await;
+            if self.done.load(Ordering::SeqCst) {
+                return Err(OrmError::msg("the transaction has already finished"));
+            }
+            Self::flush_rollbacks(shared, &mut *conn).await?;
+            C::TransactionManager::begin_transaction(&mut *conn)
+                .await
+                .map_err(diesel_err)?;
             Ok(Box::new(DieselTxn::<C> {
-                conn: self.conn.clone(),
+                shared: Some(shared.clone()),
                 done: AtomicBool::new(false),
             }) as Box<dyn Transaction>)
         })
@@ -303,14 +434,27 @@ impl<C: DieselConn> Connection for DieselTxn<C> {
     }
 }
 
-impl<C: DieselConn> Transaction for DieselTxn<C> {
+impl<C> Transaction for DieselTxn<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
     fn commit(&self) -> BoxFut<'_, Result<(), OrmError>> {
         Box::pin(async move {
-            let r = self
-                .with(|c| C::TransactionManager::commit_transaction(c).map_err(diesel_err))
-                .await;
-            self.done.store(true, Ordering::SeqCst);
-            r
+            let shared = self.shared()?;
+            let mut conn = shared.conn.lock().await;
+            if self.done.load(Ordering::SeqCst) {
+                return Err(OrmError::msg("the transaction has already finished"));
+            }
+            Self::flush_rollbacks(shared, &mut *conn).await?;
+            if self.done.swap(true, Ordering::SeqCst) {
+                return Err(OrmError::msg("the transaction has already finished"));
+            }
+            C::TransactionManager::commit_transaction(&mut *conn)
+                .await
+                .map_err(diesel_err)
         })
     }
 
@@ -319,11 +463,20 @@ impl<C: DieselConn> Transaction for DieselTxn<C> {
             if self.done.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let r = self
-                .with(|c| C::TransactionManager::rollback_transaction(c).map_err(diesel_err))
-                .await;
-            self.done.store(true, Ordering::SeqCst);
-            r
+            let Some(shared) = self.shared.as_ref() else {
+                return Ok(());
+            };
+            let mut conn = shared.conn.lock().await;
+            if self.done.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            Self::flush_rollbacks(shared, &mut *conn).await?;
+            if self.done.swap(true, Ordering::SeqCst) {
+                return Ok(());
+            }
+            C::TransactionManager::rollback_transaction(&mut *conn)
+                .await
+                .map_err(diesel_err)
         })
     }
 
@@ -332,17 +485,51 @@ impl<C: DieselConn> Transaction for DieselTxn<C> {
     }
 }
 
-impl<C: DieselConn> Drop for DieselTxn<C> {
+impl<C> Drop for DieselTxn<C>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
     fn drop(&mut self) {
-        if self.done.swap(true, Ordering::SeqCst) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        if !self.done.swap(true, Ordering::SeqCst) {
+            shared.pending_rollbacks.fetch_add(1, Ordering::SeqCst);
+        }
+        // While an enclosing transaction still holds the connection, its next
+        // operation will flush `pending_rollbacks` before running anything.
+        let Ok(shared) = Arc::try_unwrap(shared) else {
+            return;
+        };
+        let pending = shared.pending_rollbacks.swap(0, Ordering::SeqCst);
+        let mut conn = shared.conn.into_inner();
+        if pending == 0 {
+            if conn.is_broken() {
+                let _ = Pooled::take(conn);
+            }
             return;
         }
-        // synchronously, so the savepoint is gone before the enclosing
-        // transaction runs its next statement
-        if let Ok(mut g) = self.conn.lock() {
-            if let Err(e) = C::TransactionManager::rollback_transaction(&mut *g) {
-                tracing::warn!("rolling back a dropped transaction failed: {e}");
-            }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut ok = true;
+                for _ in 0..pending {
+                    if let Err(e) = C::TransactionManager::rollback_transaction(&mut *conn).await {
+                        tracing::warn!("rolling back a dropped transaction failed: {e}");
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || conn.is_broken() {
+                    let _ = Pooled::take(conn);
+                }
+            });
+        } else {
+            // No Tokio runtime: detach so the connection closes immediately
+            // (rolling back on disconnect) instead of returning open to the pool.
+            let _ = Pooled::take(conn);
         }
     }
 }
@@ -398,11 +585,12 @@ mod sqlite {
     use ::diesel::query_builder::{BoxedSqlQuery, SqlQuery};
     use ::diesel::row::{Field, NamedRow, Row};
     use ::diesel::sql_types as st;
-    use ::diesel::sqlite::{Sqlite, SqliteConnection, SqliteType, SqliteValue};
-    use ::diesel::{sql_query, QueryResult, RunQueryDsl};
+    use ::diesel::sqlite::{Sqlite, SqliteType, SqliteValue};
+    use ::diesel::{sql_query, QueryResult};
+    use ::diesel_async::{RunQueryDsl, SimpleAsyncConnection};
     use sea_query::Value as V;
 
-    use super::{Backend, DieselConn, DynRow, Stmt};
+    use super::{AsyncSqliteConnection, Backend, BoxFut, DieselConn, DynRow, Stmt};
 
     type Q = BoxedSqlQuery<'static, Sqlite, SqlQuery>;
 
@@ -464,26 +652,31 @@ mod sqlite {
         }
     }
 
-    impl DieselConn for SqliteConnection {
+    impl DieselConn for AsyncSqliteConnection {
         const BACKEND: Backend = Backend::Sqlite;
 
-        fn run_query(&mut self, stmt: Stmt) -> QueryResult<Vec<DynRow>> {
-            boxed(stmt).load(self)
+        fn run_query(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<Vec<DynRow>>> {
+            Box::pin(async move { boxed(stmt).load(self).await })
         }
 
-        fn run_execute(&mut self, stmt: Stmt) -> QueryResult<usize> {
-            boxed(stmt).execute(self)
+        fn run_execute(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<usize>> {
+            Box::pin(async move { boxed(stmt).execute(self).await })
         }
 
-        fn last_insert_id(&mut self) -> QueryResult<u64> {
-            let rows: Vec<DynRow> = sql_query("SELECT last_insert_rowid() AS id").load(self)?;
-            Ok(first_u64(rows))
+        fn last_insert_id(&mut self) -> BoxFut<'_, QueryResult<u64>> {
+            Box::pin(async move {
+                let rows: Vec<DynRow> = sql_query("SELECT last_insert_rowid() AS id")
+                    .load(self)
+                    .await?;
+                Ok(first_u64(rows))
+            })
         }
 
-        fn on_connect(&mut self) -> QueryResult<()> {
-            sql_query("PRAGMA foreign_keys = ON").execute(self)?;
-            sql_query("PRAGMA busy_timeout = 5000").execute(self)?;
-            Ok(())
+        fn on_connect(&mut self) -> BoxFut<'_, QueryResult<()>> {
+            Box::pin(async move {
+                self.batch_execute("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+                    .await
+            })
         }
     }
 
@@ -499,14 +692,17 @@ mod sqlite {
 #[cfg(feature = "postgres")]
 mod postgres {
     use ::diesel::deserialize::{self, FromSql, QueryableByName};
-    use ::diesel::pg::{Pg, PgConnection, PgValue};
+    use ::diesel::pg::{Pg, PgValue};
     use ::diesel::query_builder::{BoxedSqlQuery, SqlQuery};
     use ::diesel::row::{Field, NamedRow, Row};
     use ::diesel::sql_types as st;
-    use ::diesel::{sql_query, QueryResult, RunQueryDsl};
+    use ::diesel::{sql_query, QueryResult};
+    use ::diesel_async::RunQueryDsl;
     use sea_query::Value as V;
 
-    use super::{big_to_value, decimal_to_big, Backend, DieselConn, DynRow, Stmt};
+    use super::{
+        big_to_value, decimal_to_big, AsyncPgConnection, Backend, BoxFut, DieselConn, DynRow, Stmt,
+    };
 
     type Q = BoxedSqlQuery<'static, Pg, SqlQuery>;
 
@@ -590,19 +786,19 @@ mod postgres {
         }
     }
 
-    impl DieselConn for PgConnection {
+    impl DieselConn for AsyncPgConnection {
         const BACKEND: Backend = Backend::Postgres;
 
-        fn run_query(&mut self, stmt: Stmt) -> QueryResult<Vec<DynRow>> {
-            boxed(stmt).load(self)
+        fn run_query(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<Vec<DynRow>>> {
+            Box::pin(async move { boxed(stmt).load(self).await })
         }
 
-        fn run_execute(&mut self, stmt: Stmt) -> QueryResult<usize> {
-            boxed(stmt).execute(self)
+        fn run_execute(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<usize>> {
+            Box::pin(async move { boxed(stmt).execute(self).await })
         }
 
-        fn last_insert_id(&mut self) -> QueryResult<u64> {
-            Ok(0)
+        fn last_insert_id(&mut self) -> BoxFut<'_, QueryResult<u64>> {
+            Box::pin(async { Ok(0) })
         }
     }
 }
@@ -610,14 +806,18 @@ mod postgres {
 #[cfg(feature = "mysql")]
 mod mysql {
     use ::diesel::deserialize::{self, FromSql, QueryableByName};
-    use ::diesel::mysql::{Mysql, MysqlConnection, MysqlType, MysqlValue};
+    use ::diesel::mysql::{Mysql, MysqlType, MysqlValue};
     use ::diesel::query_builder::{BoxedSqlQuery, SqlQuery};
     use ::diesel::row::{Field, NamedRow, Row};
     use ::diesel::sql_types as st;
-    use ::diesel::{sql_query, QueryResult, RunQueryDsl};
+    use ::diesel::{sql_query, QueryResult};
+    use ::diesel_async::RunQueryDsl;
     use sea_query::Value as V;
 
-    use super::{big_to_value, decimal_to_big, Backend, DieselConn, DynRow, Stmt};
+    use super::{
+        big_to_value, decimal_to_big, AsyncMysqlConnection, Backend, BoxFut, DieselConn, DynRow,
+        Stmt,
+    };
 
     type Q = BoxedSqlQuery<'static, Mysql, SqlQuery>;
 
@@ -723,26 +923,30 @@ mod mysql {
         }
     }
 
-    impl DieselConn for MysqlConnection {
+    impl DieselConn for AsyncMysqlConnection {
         const BACKEND: Backend = Backend::MySql;
 
-        fn run_query(&mut self, stmt: Stmt) -> QueryResult<Vec<DynRow>> {
-            boxed(stmt).load(self)
+        fn run_query(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<Vec<DynRow>>> {
+            Box::pin(async move { boxed(stmt).load(self).await })
         }
 
-        fn run_execute(&mut self, stmt: Stmt) -> QueryResult<usize> {
-            boxed(stmt).execute(self)
+        fn run_execute(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<usize>> {
+            Box::pin(async move { boxed(stmt).execute(self).await })
         }
 
-        fn last_insert_id(&mut self) -> QueryResult<u64> {
-            let rows: Vec<DynRow> = sql_query("SELECT LAST_INSERT_ID() AS id").load(self)?;
-            Ok(
-                match rows.into_iter().next().and_then(|r| r.0.into_iter().next()) {
-                    Some((_, V::BigUnsigned(Some(n)))) => n,
-                    Some((_, V::BigInt(Some(n)))) => n.max(0) as u64,
-                    _ => 0,
-                },
-            )
+        fn last_insert_id(&mut self) -> BoxFut<'_, QueryResult<u64>> {
+            Box::pin(async move {
+                let rows: Vec<DynRow> = sql_query("SELECT LAST_INSERT_ID() AS id")
+                    .load(self)
+                    .await?;
+                Ok(
+                    match rows.into_iter().next().and_then(|r| r.0.into_iter().next()) {
+                        Some((_, V::BigUnsigned(Some(n)))) => n,
+                        Some((_, V::BigInt(Some(n)))) => n.max(0) as u64,
+                        _ => 0,
+                    },
+                )
+            })
         }
     }
 }

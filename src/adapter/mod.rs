@@ -9,9 +9,10 @@
 //! - [`sea_orm`] (feature `sea-orm`, default): a SeaORM `DatabaseConnection`.
 //!   Models described from SeaORM entities ([`crate::entity::model`]) keep
 //!   running through the entity's own query API.
-//! - [`diesel`] (feature `diesel`): a Diesel r2d2 pool of SQLite, Postgres
-//!   or MySQL connections. Diesel is synchronous: statements run on
-//!   `spawn_blocking` threads.
+//! - [`diesel`] (feature `diesel`): a `diesel-async` + `deadpool` pool of
+//!   Postgres (`AsyncPgConnection`), MySQL (`AsyncMysqlConnection`), or SQLite
+//!   (`AsyncSqliteConnection` via `SyncConnectionWrapper`). Postgres and MySQL
+//!   run natively async on Tokio.
 //!
 //! - [`replicas`]: a primary with read replicas ([`replicas::ReadReplicas`]),
 //!   over connections of any adapter.

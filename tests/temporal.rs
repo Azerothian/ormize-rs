@@ -13,7 +13,9 @@
 
 #![cfg(feature = "sea-orm")]
 
-use ormize::adapter::{Backend, Pool};
+#[cfg(feature = "postgres")]
+use ormize::adapter::Backend;
+use ormize::adapter::Pool;
 use ormize::read::{ListQuery, Reader};
 use ormize::write::{MutationArgs, RawKeys, Writer};
 use ormize::{Definition, Registry};
@@ -245,6 +247,7 @@ async fn writes(regs: &Regs, pool: &Pool) -> Vec<Value> {
 
 /// Every comparison on every date/time column, in both models, with values
 /// in other offsets than the stored ones; then uuid, numeric and jsonb.
+#[cfg(feature = "postgres")]
 async fn filters(regs: &Regs, pool: &Pool) {
     let check = |model: &'static str, where_: Value, want: &'static [&'static str]| {
         let where_ = where_.clone();
@@ -546,8 +549,11 @@ async fn every_date_flavour_is_written_and_filtered_on_postgres() {
     // the Diesel adapter: the definition model (an entity needs SeaORM)
     #[cfg(feature = "diesel")]
     if let Ok(b) = std::env::var("ORMIZE_PG_B") {
-        let pool = ormize::adapter::diesel::connect::<diesel::PgConnection>(&brisbane(&b))
-            .expect("connect");
+        let pool = ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncPgConnection>(
+            &brisbane(&b),
+        )
+        .await
+        .expect("connect");
         let slots = registry();
         pool.execute(ormize::adapter::Stmt::raw("DROP TABLE IF EXISTS \"Slots\""))
             .await

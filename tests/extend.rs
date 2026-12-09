@@ -881,9 +881,11 @@ async fn belongs_to_many_through_model_and_pascal_case_table_apply_columns() {
 async fn diesel_adapter_supports_extensions_and_apply_columns() {
     let base_reg = registry_from_json(base_definitions());
     let _tmp = common::TempDb::new("extend-diesel");
-    let pool =
-        ormize::adapter::diesel::connect::<diesel::SqliteConnection>(&_tmp.0.display().to_string())
-            .expect("diesel connect");
+    let pool = ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncSqliteConnection>(
+        &_tmp.0.display().to_string(),
+    )
+    .await
+    .expect("diesel connect");
 
     common::create_tables(&base_reg, &pool).await;
 

@@ -439,7 +439,9 @@ async fn postgis_on_postgres() {
     #[cfg(feature = "diesel")]
     if let Ok(b) = std::env::var("ORMIZE_PG_B") {
         let diesel = scenario(
-            ormize::adapter::diesel::connect::<diesel::PgConnection>(&b).expect("connect"),
+            ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncPgConnection>(&b)
+                .await
+                .expect("connect"),
         )
         .await;
         for (i, (x, y)) in sea.iter().zip(&diesel).enumerate() {
