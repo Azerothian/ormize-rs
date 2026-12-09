@@ -887,6 +887,7 @@ where
 #[derive(Default)]
 pub struct Models {
     entries: Vec<Box<dyn Entry>>,
+    extensions: crate::extend::ModelExtensions,
     writable_foreign_keys: bool,
     global_hooks: Vec<(String, GlobalHookFn)>,
     cache: Option<Arc<crate::cache::ReadCache>>,
@@ -941,6 +942,36 @@ impl Models {
     {
         self.entries.push(Box::new(m));
         self
+    }
+
+    /// Extend any registered model (`model` name) with extra columns,
+    /// relationships, hooks, methods, or field metadata. Multiple calls for
+    /// the same model merge in order.
+    ///
+    /// Extensions are applied inside [`Self::registry`] right after base
+    /// models and base relationships are resolved, and **before**
+    /// `writable_foreign_keys` and `global_hooks` so extended FKs and columns
+    /// automatically participate in both.
+    pub fn extend<F>(mut self, model: impl Into<String>, f: F) -> Self
+    where
+        F: FnOnce(crate::extend::ModelExtension) -> crate::extend::ModelExtension,
+    {
+        self.extensions = self.extensions.extend(model, f);
+        self
+    }
+
+    /// Merge a pre-built [`crate::extend::ModelExtensions`] bundle into this
+    /// collection.
+    pub fn with_extensions(mut self, ext: crate::extend::ModelExtensions) -> Self {
+        self.extensions.merge(ext);
+        self
+    }
+
+    /// The extensions registered on this [`Models`] collection (e.g. for
+    /// [`crate::extend::ModelExtensions::apply_columns`] or
+    /// [`crate::extend::ModelExtensions::alter_statements`]).
+    pub fn extensions(&self) -> &crate::extend::ModelExtensions {
+        &self.extensions
     }
 
     /// Derive the gqlize registry from the entities.
@@ -1133,6 +1164,9 @@ impl Models {
             plugins: self.plugins.clone(),
         };
         registry.attach_tables();
+        if !self.extensions.is_empty() {
+            registry.apply_extensions(&self.extensions)?;
+        }
         if self.writable_foreign_keys {
             registry.writable_foreign_keys();
         }

@@ -28,6 +28,7 @@ pub mod convert;
 pub mod csv;
 pub mod definition;
 pub mod entity;
+pub mod extend;
 pub mod filter;
 pub mod geometry;
 pub mod model;
@@ -42,6 +43,7 @@ pub mod write;
 pub use definition::Definition;
 #[cfg(feature = "sea-orm")]
 pub use entity::{model as describe, Models};
+pub use extend::{ColumnExt, ExtendedEntity, ModelExtension, ModelExtensions};
 pub use model::{DefinitionError, Registry};
 
 /// An error from the model layer: a message, as gqlize/ormize report them,

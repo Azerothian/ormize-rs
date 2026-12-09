@@ -36,6 +36,8 @@ pub struct TableEntity {
     specs: Vec<ColumnSpec>,
     /// Each column's PostGIS declaration, when it is a geometry column.
     geo: Vec<Option<Geometry>>,
+    /// Optional SQL `DEFAULT` value per column (for `CREATE TABLE`).
+    defaults: Vec<Option<sea_query::Value>>,
 }
 
 impl TableEntity {
@@ -48,11 +50,13 @@ impl TableEntity {
             .iter()
             .map(|c| Geometry::from_column_type(&c.ty))
             .collect();
+        let defaults = vec![None; columns.len()];
         TableEntity {
             table: table.into(),
             columns,
             specs,
             geo,
+            defaults,
         }
     }
 
@@ -81,19 +85,28 @@ impl TableEntity {
 
     /// A model's table: one column per field.
     pub fn of(m: &Model) -> Self {
-        let columns = m
-            .fields
-            .values()
-            .map(|f| TableColumn {
+        let mut columns = Vec::with_capacity(m.fields.len());
+        let mut defaults = Vec::with_capacity(m.fields.len());
+        for f in m.fields.values() {
+            let ty = column_type(&f.data_type);
+            let default = f
+                .default_value
+                .as_ref()
+                .filter(|_| Geometry::from_column_type(&ty).is_none())
+                .and_then(|v| to_db_value(&ty, v).ok());
+            columns.push(TableColumn {
                 name: f.column.clone(),
-                ty: column_type(&f.data_type),
+                ty,
                 primary_key: f.primary_key,
                 auto_increment: f.auto_increment,
                 not_null: f.primary_key || f.ddl_not_null,
                 unique: f.unique,
-            })
-            .collect();
-        TableEntity::new(m.table.clone(), columns)
+            });
+            defaults.push(default);
+        }
+        let mut entity = TableEntity::new(m.table.clone(), columns);
+        entity.defaults = defaults;
+        entity
     }
 
     /// A `belongsToMany` join table without a model: its two keys (typed as
@@ -336,13 +349,16 @@ impl DynEntity for TableEntity {
         let mut t = sea_query::Table::create();
         t.table(Alias::new(&self.table)).if_not_exists();
         let pks: Vec<&TableColumn> = self.columns.iter().filter(|c| c.primary_key).collect();
-        for c in &self.columns {
+        for (i, c) in self.columns.iter().enumerate() {
             let mut d = ColumnDef::new_with_type(Alias::new(&c.name), c.ty.clone());
             if c.not_null {
                 d.not_null();
             }
             if c.unique && !c.primary_key {
                 d.unique_key();
+            }
+            if let Some(Some(v)) = self.defaults.get(i) {
+                d.default(v.clone());
             }
             if pks.len() == 1 && c.primary_key {
                 d.primary_key();
