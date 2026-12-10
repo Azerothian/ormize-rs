@@ -267,7 +267,7 @@ conformance fixtures are read by gqlize and this crate alike.
 | --- | --- |
 | `name` | Model name (the projection's type name). |
 | `define` | Columns in order (`IndexMap<String, FieldDefinition>`); order is significant. |
-| `options` | `ModelOptions`: `timestamps` (default **true**), `paranoid`, `tableName`, `freezeTableName`, `rls` (§16), `filters` (global filters, §12.2). |
+| `options` | `ModelOptions`: `timestamps` (default **true**), `paranoid`, `tableName`, `freezeTableName`, `schema` (§5.6), `rls` (§16), `filters` (global filters, §12.2). |
 | `relationships` | `Relationship { type, model, name, options }`; `type` is `belongsTo`, `hasOne`, `hasMany` or `belongsToMany`; options `foreignKey`, `sourceKey`, `targetKey`, `through`, `otherKey`. |
 | `comment`, `comments` | Descriptions (`comments.fields` wins over a field's own). |
 | `ignoreFields` | Fields left out of every generated type. |
@@ -308,7 +308,8 @@ pub struct Registry {
     pub plugins: plugin::Plugins,
 }
 pub struct Model {
-    pub name: String, pub table: String, pub definition: Definition,
+    pub name: String, pub table: String, pub schema: Option<String>,
+    pub definition: Definition,
     pub fields: IndexMap<String, FieldMeta>,
     pub associations: IndexMap<String, Association>,
     pub primary_key: String, pub primary_keys: Vec<String>,
@@ -329,7 +330,8 @@ timestamp), `unique`, `deprecated`.
 the source for `belongsTo`, on the target for `hasOne` / `hasMany`, the
 join column to the source for `belongsToMany`), `source_key`, and for
 `belongsToMany` `other_key`, `target_key`, `through`, `through_model`
-(the join model is registered) and `join` (a `JoinTable` when it is not).
+(the join model is registered) and `join` (a `JoinTable` when it is not;
+its `schema` is the source model's).
 
 ### 5.2 `Registry::new(definitions)`: resolution rules
 
@@ -473,6 +475,32 @@ the keys they reference, plus its timestamps).
   `ST_GeomFromGeoJSON`; its `ColumnSpec` from `columns()` is `Json`. A
   table with a geometry column refuses `find`, `insert` and `update` on any
   backend but Postgres.
+- `schema` (set by `TableEntity::of` from the model, or `with_schema`)
+  qualifies every statement: `FROM` / `INSERT INTO` / `UPDATE` / `DELETE
+  FROM` / `CREATE TABLE` name `schema.table`, and `ORDER BY` columns are
+  `schema.table.column`.
+
+### 5.6 Schemas
+
+A model's `options.schema` (Sequelize's `schema`) puts its table in a
+database schema; `Model::schema` holds it. A SeaORM entity's `schema_name`
+and a Diesel `table! { schema.table { .. } }` give the same. Unset, nothing
+changes: tables are unqualified and found through the search path.
+
+With a schema, every statement ormize builds names the table
+`schema.table` (`Model::table_name()`): the entity's reads and writes,
+`EXISTS` subqueries for required relationships, quantifier subqueries,
+eager JOINs, join counts, related-row lookups, `CREATE TABLE`, extension
+`ALTER TABLE` (whose catalog lookup reads that schema), and RLS DDL (§16.3).
+A correlated column read from an unaliased parent is
+`schema.table.column` (`Model::column_name()`), so two models whose tables
+share a name in different schemas (`plugin_a.items`, `o_org1.items`) can
+be joined and filtered against each other. A plain `belongsToMany` join
+table lives in its source model's schema
+(`Association::join_table_name()`); a join model has its own.
+
+Schemas are a Postgres feature first; on MySQL a schema is a database, on
+SQLite an attached database.
 
 ---
 
@@ -1441,6 +1469,11 @@ turns a `using` / `withCheck` (a portable `where` or SQL fragment) into SQL:
   comment (a same-named policy not created by gqlize raises an exception),
   stale managed policies dropped; finally unused `gqlize_rls_*` functions
   dropped, then `COMMIT`.
+- A model with its own `schema` (§5.6) is named `"schema"."table"` in its
+  `CREATE POLICY ... ON`, `ALTER TABLE`, `DROP POLICY`, `COMMENT ON POLICY`
+  and `'"schema"."table"'::regclass` lookups, and quantifiers into it read
+  it qualified. A model without one is printed as gqlize prints it
+  (unqualified even with `RlsSqlOptions::schema`), so the goldens hold.
 - `deleted_at_warnings(registry, soft_delete_flag)`: without a soft-delete
   flag, one warning per policy on a paranoid model whose filter-vocabulary
   expression mentions `deletedAt` (RFC §6.8).

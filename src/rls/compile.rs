@@ -119,9 +119,14 @@ impl<'a> PolicyCompiler<'a> {
             .unwrap_or_else(|| model.to_string())
     }
 
-    /// `quoteTable(getTableName(model))`.
+    /// `quoteTable(getTableName(model))`. A model's own schema
+    /// (`options.schema`) wins over the compiler's.
     pub(crate) fn quote_model_table(&self, model: &str) -> String {
-        match (self.registry.model(model), &self.table_schema) {
+        let m = self.registry.model(model);
+        let schema = m
+            .and_then(|m| m.schema.as_ref())
+            .or(self.table_schema.as_ref());
+        match (m, schema) {
             (Some(m), Some(schema)) => format!(
                 "{}.{}",
                 Self::quote_identifier(schema),

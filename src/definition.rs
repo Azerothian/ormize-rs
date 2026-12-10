@@ -289,6 +289,11 @@ pub struct ModelOptions {
     pub table_name: Option<String>,
     #[serde(default)]
     pub freeze_table_name: bool,
+    /// The database schema the table lives in (Sequelize's `schema`): every
+    /// statement ormize builds for the model names it as `schema.table`.
+    /// Unset, the table is unqualified (the connection's search path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     /// Postgres row-level security (gqlize `options.rls`); see [`crate::rls`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rls: Option<crate::rls::RlsOptions>,
@@ -338,6 +343,7 @@ impl Default for ModelOptions {
             paranoid: false,
             table_name: None,
             freeze_table_name: false,
+            schema: None,
             rls: None,
             filters: IndexMap::new(),
         }

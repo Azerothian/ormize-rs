@@ -26,10 +26,36 @@ pub struct TableColumn {
     pub unique: bool,
 }
 
+/// A table as statements name it: `schema.table` with a schema, else the
+/// bare table.
+pub fn table_name(schema: Option<&str>, table: &str) -> sea_query::TableName {
+    match schema {
+        Some(s) => (Alias::new(s), Alias::new(table)).into(),
+        None => Alias::new(table).into(),
+    }
+}
+
+/// A column qualified by its table: `schema.table.column` with a schema,
+/// else `table.column`.
+pub fn column_name(schema: Option<&str>, table: &str, column: &str) -> sea_query::ColumnName {
+    match schema {
+        Some(s) => (Alias::new(s), Alias::new(table), Alias::new(column)).into(),
+        None => (Alias::new(table), Alias::new(column)).into(),
+    }
+}
+
+/// A column of `table` (a name from [`table_name`]).
+pub fn column_of(table: sea_query::TableName, column: &str) -> sea_query::ColumnName {
+    use sea_query::IntoIden;
+    sea_query::ColumnName(Some(table), Alias::new(column).into_iden())
+}
+
 /// A table described by its columns.
 #[derive(Debug, Clone)]
 pub struct TableEntity {
     pub table: String,
+    /// The schema the table lives in; `None` leaves it unqualified.
+    pub schema: Option<String>,
     pub columns: Vec<TableColumn>,
     /// The columns as their reads decode them (a geometry column's GeoJSON
     /// as `Json`).
@@ -53,11 +79,23 @@ impl TableEntity {
         let defaults = vec![None; columns.len()];
         TableEntity {
             table: table.into(),
+            schema: None,
             columns,
             specs,
             geo,
             defaults,
         }
+    }
+
+    /// The same table in `schema` (`None`: unqualified).
+    pub fn with_schema(mut self, schema: Option<impl Into<String>>) -> Self {
+        self.schema = schema.map(Into::into);
+        self
+    }
+
+    /// The table as statements name it.
+    pub fn table_name(&self) -> sea_query::TableName {
+        table_name(self.schema.as_deref(), &self.table)
     }
 
     /// Whether any column is a PostGIS geometry column.
@@ -104,7 +142,7 @@ impl TableEntity {
             });
             defaults.push(default);
         }
-        let mut entity = TableEntity::new(m.table.clone(), columns);
+        let mut entity = TableEntity::new(m.table.clone(), columns).with_schema(m.schema.clone());
         entity.defaults = defaults;
         entity
     }
@@ -179,7 +217,7 @@ impl TableEntity {
 
     fn select(&self) -> sea_query::SelectStatement {
         let mut q = Query::select();
-        q.from(Alias::new(&self.table));
+        q.from(self.table_name());
         for (i, c) in self.columns.iter().enumerate() {
             if self.geo[i].is_some() {
                 q.expr_as(self.read_expr(i), Alias::new(&c.name));
@@ -205,7 +243,7 @@ impl TableEntity {
             .collect();
         let pairs = self.values(values)?;
         let mut q = Query::insert();
-        q.into_table(Alias::new(&self.table));
+        q.into_table(self.table_name());
         if pairs.is_empty() {
             q.or_default_values();
         } else {
@@ -277,7 +315,7 @@ impl DynEntity for TableEntity {
             for (col, desc) in &q.order {
                 self.column(col)?;
                 s.order_by(
-                    (Alias::new(&self.table), Alias::new(col)),
+                    column_name(self.schema.as_deref(), &self.table, col),
                     if *desc { Order::Desc } else { Order::Asc },
                 );
             }
@@ -304,7 +342,7 @@ impl DynEntity for TableEntity {
         Box::pin(async move {
             let mut s = Query::select();
             s.expr_as(Expr::cust("COUNT(*)"), Alias::new("n"))
-                .from(Alias::new(&self.table))
+                .from(self.table_name())
                 .cond_where(condition);
             query_u64(db, db.backend().build(&s)).await
         })
@@ -330,7 +368,7 @@ impl DynEntity for TableEntity {
             }
             self.require_backend(db.backend())?;
             let mut q = Query::update();
-            q.table(Alias::new(&self.table))
+            q.table(self.table_name())
                 .values(self.values(values)?)
                 .cond_where(condition);
             Ok(db.execute(db.backend().build(&q)).await?.rows_affected)
@@ -340,14 +378,14 @@ impl DynEntity for TableEntity {
     fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
         Box::pin(async move {
             let mut q = Query::delete();
-            q.from_table(Alias::new(&self.table)).cond_where(condition);
+            q.from_table(self.table_name()).cond_where(condition);
             Ok(db.execute(db.backend().build(&q)).await?.rows_affected)
         })
     }
 
     fn create_table(&self, backend: Backend) -> TableCreateStatement {
         let mut t = sea_query::Table::create();
-        t.table(Alias::new(&self.table)).if_not_exists();
+        t.table(self.table_name()).if_not_exists();
         let pks: Vec<&TableColumn> = self.columns.iter().filter(|c| c.primary_key).collect();
         for (i, c) in self.columns.iter().enumerate() {
             let mut d = ColumnDef::new_with_type(Alias::new(&c.name), c.ty.clone());
@@ -407,7 +445,8 @@ impl Registry {
                         (other, key_type(self, &a.target, tk)),
                     ],
                     j.timestamps.as_ref(),
-                );
+                )
+                .with_schema(j.schema.clone());
                 joins.push((m.name.clone(), a.name.clone(), e));
             }
         }

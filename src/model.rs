@@ -74,6 +74,8 @@ pub struct Association {
 #[derive(Debug, Clone)]
 pub struct JoinTable {
     pub table: String,
+    /// The schema the join table lives in: its source model's.
+    pub schema: Option<String>,
     /// The `createdAt` / `updatedAt` columns Sequelize stamps on new links.
     pub timestamps: Option<(String, String)>,
     /// The junction's operations (a SeaORM junction entity, or a
@@ -112,6 +114,19 @@ impl Association {
 
     /// A `belongsToMany`'s join table and its two key columns
     /// (`foreign_key` → source, `other_key` → target).
+    /// A `belongsToMany`'s join table as statements name it (schema
+    /// qualified when the join model, or for a plain join table the source
+    /// model, has a schema).
+    pub fn join_table_name(&self, registry: &Registry) -> Option<sea_query::TableName> {
+        if self.through_model {
+            let jm = registry.model(self.through.as_ref()?)?;
+            Some(jm.table_name())
+        } else {
+            let j = self.join.as_ref()?;
+            Some(crate::table::table_name(j.schema.as_deref(), &j.table))
+        }
+    }
+
     pub fn join_columns(&self, registry: &Registry) -> Option<(String, String, String)> {
         let other = self.other_key.as_ref()?;
         if self.through_model {
@@ -134,6 +149,9 @@ impl Association {
 pub struct Model {
     pub name: String,
     pub table: String,
+    /// The database schema the table lives in (`options.schema`, or a SeaORM
+    /// entity's `schema_name`); `None` is unqualified.
+    pub schema: Option<String>,
     pub definition: Definition,
     pub fields: IndexMap<String, FieldMeta>,
     pub associations: IndexMap<String, Association>,
@@ -416,6 +434,19 @@ impl Model {
         self.fields.get(name)
     }
 
+    /// The model's table as statements name it: `schema.table` when the
+    /// model has a schema.
+    pub fn table_name(&self) -> sea_query::TableName {
+        crate::table::table_name(self.schema.as_deref(), &self.table)
+    }
+
+    /// One of the model's columns qualified by its table (and schema):
+    /// `schema.table.column`, for a statement that reads the table without
+    /// an alias.
+    pub fn column_name(&self, column: &str) -> sea_query::ColumnName {
+        crate::table::column_name(self.schema.as_deref(), &self.table, column)
+    }
+
     pub fn soft_deletes(&self) -> bool {
         self.definition.options.paranoid
     }
@@ -542,6 +573,7 @@ impl Registry {
                         } else {
                             Some(JoinTable {
                                 table: through.clone(),
+                                schema: models[source].schema.clone(),
                                 timestamps: Some(("createdAt".into(), "updatedAt".into())),
                                 entity: None,
                             })
@@ -695,6 +727,7 @@ fn base_model(def: Definition) -> Model {
     Model {
         name: def.name.clone(),
         table,
+        schema: def.options.schema.clone(),
         primary_keys: vec![primary_key.clone()],
         primary_key,
         definition: def,

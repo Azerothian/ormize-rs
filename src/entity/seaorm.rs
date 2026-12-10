@@ -83,6 +83,7 @@ where
                     })
                     .collect(),
             )
+            .with_schema(E::default().schema_name())
         });
         Handle {
             table,
@@ -833,6 +834,7 @@ where
                 paranoid: self.paranoid,
                 table_name: Some(E::default().table_name().to_string()),
                 freeze_table_name: true,
+                schema: E::default().schema_name().map(str::to_string),
                 rls: self.rls.clone(),
                 filters: self.filters.clone(),
             },
@@ -871,6 +873,7 @@ where
         Ok(Model {
             name: self.name.clone(),
             table: E::default().table_name().to_string(),
+            schema: E::default().schema_name().map(str::to_string),
             definition,
             fields,
             associations: IndexMap::new(),
@@ -1115,6 +1118,7 @@ impl Models {
                         false,
                         Some(crate::model::JoinTable {
                             table: join_table.clone(),
+                            schema: models.get(&source).and_then(|m| m.schema.clone()),
                             timestamps: mm.timestamps.clone(),
                             entity: Some(mm.junction.clone()),
                         }),

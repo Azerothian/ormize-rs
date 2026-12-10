@@ -64,6 +64,25 @@ pub fn parse_quantifier(v: &Value) -> Option<(&str, &Map<String, Value>)> {
     ))
 }
 
+/// What a filter's columns belong to: the model's own table (unaliased,
+/// schema-qualified when it has a schema), or an alias (a JOIN's, or a
+/// quantifier subquery's `_qN`).
+#[derive(Clone, Copy)]
+enum Parent<'p> {
+    Table(&'p Model),
+    Alias(&'p str),
+}
+
+impl Parent<'_> {
+    /// `parent.column`: `schema.table.column` for a table, `alias.column`.
+    fn column(&self, column: &str) -> sea_query::ColumnName {
+        match self {
+            Parent::Table(m) => m.column_name(column),
+            Parent::Alias(a) => (Alias::new(*a), Alias::new(column)).into(),
+        }
+    }
+}
+
 /// Build the condition for `where` on `model`. `None`/`{}` is "everything".
 pub fn condition(
     cx: &FilterCtx,
@@ -76,7 +95,10 @@ pub fn condition(
             cx,
             model,
             o,
-            cx.qualifier.as_deref().unwrap_or(&model.table),
+            match cx.qualifier.as_deref() {
+                Some(q) => Parent::Alias(q),
+                None => Parent::Table(model),
+            },
         ),
         Some(other) => Err(Error::msg(format!("bad where: {other}"))),
     }
@@ -92,7 +114,7 @@ fn quantifier(
     rel: &str,
     q: &str,
     inner: &Map<String, Value>,
-    parent_ref: &str,
+    parent_ref: Parent<'_>,
 ) -> Result<Condition, Error> {
     let registry = cx
         .registry
@@ -132,7 +154,7 @@ fn quantifier(
     if assoc.is_btm() {
         // EXISTS (SELECT 1 FROM target _q WHERE _q.key IN (SELECT other FROM
         // join WHERE fk = parent.key) AND inner)
-        let (table, fk, other) = assoc
+        let (_, fk, other) = assoc
             .join_columns(registry)
             .ok_or_else(|| Error::msg(format!("`{}.{rel}` has no join table", model.name)))?;
         let tk = assoc
@@ -142,20 +164,23 @@ fn quantifier(
         let tcol = col_of(target, &tk);
         let pcol = col_of(model, &assoc.source_key);
         let join_alias = format!("{alias}j");
+        let join_table = assoc
+            .join_table_name(registry)
+            .ok_or_else(|| Error::msg(format!("`{}.{rel}` has no join table", model.name)))?;
         let link = Query::select()
             .column((Alias::new(&join_alias), Alias::new(&other)))
-            .from_as(Alias::new(&table), Alias::new(&join_alias))
+            .from_as(join_table, Alias::new(&join_alias))
             .and_where(
                 Expr::col((Alias::new(&join_alias), Alias::new(&fk)))
-                    .equals((Alias::new(parent_ref), Alias::new(&pcol))),
+                    .equals(parent_ref.column(&pcol)),
             )
             .to_owned();
         let mut sub = Query::select();
         sub.expr(Expr::val(1))
-            .from_as(Alias::new(&target.table), Alias::new(&alias))
+            .from_as(target.table_name(), Alias::new(&alias))
             .and_where(Expr::col((Alias::new(&alias), Alias::new(&tcol))).in_subquery(link));
         if !inner.is_empty() {
-            let c = object(cx, target, inner, &alias)?;
+            let c = object(cx, target, inner, Parent::Alias(&alias))?;
             if q == "every" {
                 let cond: SimpleExpr = c.into();
                 sub.and_where(
@@ -184,13 +209,13 @@ fn quantifier(
     };
     let mut sub = Query::select();
     sub.expr(Expr::val(1))
-        .from_as(Alias::new(&target.table), Alias::new(&alias))
+        .from_as(target.table_name(), Alias::new(&alias))
         .cond_where(
             Expr::col((Alias::new(&alias), Alias::new(&target_col)))
-                .equals((Alias::new(parent_ref), Alias::new(&parent_col))),
+                .equals(parent_ref.column(&parent_col)),
         );
     if !inner.is_empty() {
-        let c = object(cx, target, inner, &alias)?;
+        let c = object(cx, target, inner, Parent::Alias(&alias))?;
         if q == "every" {
             let cond: SimpleExpr = c.into();
             sub.and_where(Expr::expr(custom(cx.backend, "COALESCE(($1), FALSE)", [cond])).not());
@@ -209,7 +234,7 @@ fn object(
     cx: &FilterCtx,
     model: &Model,
     o: &Map<String, Value>,
-    parent_ref: &str,
+    parent_ref: Parent<'_>,
 ) -> Result<Condition, Error> {
     let mut all = Condition::all();
     for (key, v) in o {
@@ -525,8 +550,11 @@ fn json_to_expr(v: &Value) -> SimpleExpr {
 
 /// The alias the model's columns take here: [`FilterCtx::qualifier`] at
 /// the top level (not inside a quantifier's subquery).
-fn qualified<'q>(cx: &'q FilterCtx, parent_ref: &str) -> Option<&'q str> {
-    cx.qualifier.as_deref().filter(|q| *q == parent_ref)
+fn qualified<'q>(cx: &'q FilterCtx, parent_ref: Parent<'_>) -> Option<&'q str> {
+    match parent_ref {
+        Parent::Alias(a) => cx.qualifier.as_deref().filter(|q| *q == a),
+        Parent::Table(_) => None,
+    }
 }
 
 /// A column, qualified when asked.

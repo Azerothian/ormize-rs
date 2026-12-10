@@ -190,7 +190,14 @@ where
     }))
     .expect("an empty definition");
     def.define = define;
-    def.options.table_name = Some(table_name::<T>());
+    // a `table! { schema.table { ... } }` keeps its schema
+    let full = table_name::<T>();
+    let (schema, table) = match full.split_once('.') {
+        Some((s, t)) => (Some(s.to_string()), t.to_string()),
+        None => (None, full),
+    };
+    def.options.table_name = Some(table);
+    def.options.schema = schema;
     def.options.freeze_table_name = true;
     def.options.timestamps = timestamps;
     def.options.paranoid = paranoid;
