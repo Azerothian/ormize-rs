@@ -1420,6 +1420,11 @@ falls back to `field`; `queryExtension` to `extensions`). The first key
 present that decides (`"allow"` / `"deny"` at the top, under the model, or
 under the model's member) wins; nothing deciding means `!default_deny`.
 
+Side tables (§5.7): `rules.sides` decides `Permission::side` like a
+two-name gate (`"deny"`, `{Invoice: "deny"}`, `{Invoice: {reports:
+"deny"}}`), except that a role without a `sides` key includes every side,
+whatever `default_deny` says.
+
 Scope leaves (`rules.scope`): `"deny"`, `"none"` / `"allow"` (unscoped), or
 per model a leaf or an operation map (`read`, `write`, `create`, `update`,
 `delete`; the most specific key wins, `write` covers non-read operations, a

@@ -498,7 +498,7 @@ impl RoleBased {
             .iter()
             .chain(TWO_ARG_GATES)
             .flat_map(|(_, keys)| keys.iter().copied())
-            .chain(["scope"])
+            .chain(["scope", "sides"])
             .collect();
         let unknown: Vec<&String> = rules
             .keys()
@@ -594,6 +594,16 @@ impl Permission for RoleBased {
     }
     fn relationship(&self, model: &str, relationship: &str, _target: &str) -> bool {
         self.two("relationship", model, relationship)
+    }
+    /// `rules.sides`: `"allow"` / `"deny"`, per model, or per model and side
+    /// (`{Invoice: {reports: "deny"}}`), as the two-name gates. Unlike them,
+    /// a role whose rules have no `sides` key includes every side (the side
+    /// tables a role sees are opt-out, so `default_deny` does not drop them).
+    fn side(&self, model: &str, side: &str) -> bool {
+        if !self.rules.contains_key("sides") {
+            return true;
+        }
+        self.gate(&["sides"], |n| decide_two(n, model, side))
     }
     fn query_class_methods(&self, model: &str, method: &str) -> bool {
         self.two("queryClassMethods", model, method)
@@ -894,6 +904,32 @@ mod tests {
             ),
             json!({"field": {"User": "allow"}, "a": [1, 2]})
         );
+    }
+
+    #[test]
+    fn role_based_sides() {
+        let rules = json!({
+            "none": {"model": "allow"},
+            "some": {"sides": {"Invoice": {"reports": "deny"}, "Order": "deny"}},
+            "all": {"sides": "deny"}
+        });
+        let o = RoleBasedOptions::default;
+        let none = RoleBased::new("none", &rules, o());
+        assert!(none.side("Invoice", "reports"), "no `sides` key: included");
+        let some = RoleBased::new("some", &rules, o());
+        assert!(!some.side("Invoice", "reports"));
+        assert!(!some.side("Order", "crm"));
+        assert!(!some.side("Invoice", "crm"), "undecided: defaultDeny");
+        let lax = RoleBased::new(
+            "some",
+            &rules,
+            RoleBasedOptions {
+                default_deny: false,
+                ..o()
+            },
+        );
+        assert!(lax.side("Invoice", "crm"));
+        assert!(!RoleBased::new("all", &rules, o()).side("Invoice", "reports"));
     }
 
     #[test]
