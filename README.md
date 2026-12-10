@@ -33,6 +33,13 @@ GraphQL-free model layer, over a pluggable database adapter:
 - **Schemas.** `options.schema` (or a SeaORM entity's `schema_name`, or a
   Diesel `schema.table`) puts a model's table in a Postgres schema; every
   statement ormize builds, RLS DDL included, names it `schema.table`.
+- **Side tables.** `options.sides` (or `ModelExtension::side_table`) adds
+  flattened 1:1 extension tables, often in other schemas: their fields are
+  the model's as `<side>.<field>`, LEFT JOINed on reads and inserted /
+  upserted / stamped / deleted with the record in its transaction. Which
+  sides a request includes is `Permission::side` (narrowed by
+  `ListQuery::sides`); naming an excluded side's field is refused with
+  `SIDE_NOT_INCLUDED`.
 - **Reads and writes.** Portable `where` trees, ordering, paging (offset,
   or keyset with an `after` cursor on the sort plus the key), counts,
   includes, and gqlize's relationship verbs on create / update / delete, all
