@@ -111,8 +111,18 @@ impl<'a> PolicyCompiler<'a> {
         format!("'{}'", s.replace('\'', "''").replace('\0', "\\0"))
     }
 
+    /// A side table named as a policy model: `<Owner>.<side>`
+    /// ([`crate::side`]).
+    pub(crate) fn side_ref(&self, model: &str) -> Option<&'a crate::side::SideTable> {
+        let (owner, side) = model.split_once('.')?;
+        self.registry.model(owner)?.sides.get(side)
+    }
+
     /// The table of a model (its name when unknown, like Sequelize's host).
     pub(crate) fn table_name(&self, model: &str) -> String {
+        if let Some(s) = self.side_ref(model) {
+            return s.table.clone();
+        }
         self.registry
             .model(model)
             .map(|m| m.table.clone())
@@ -122,6 +132,16 @@ impl<'a> PolicyCompiler<'a> {
     /// `quoteTable(getTableName(model))`. A model's own schema
     /// (`options.schema`) wins over the compiler's.
     pub(crate) fn quote_model_table(&self, model: &str) -> String {
+        if let Some(s) = self.side_ref(model) {
+            return match &s.schema {
+                Some(schema) => format!(
+                    "{}.{}",
+                    Self::quote_identifier(schema),
+                    Self::quote_identifier(&s.table)
+                ),
+                None => Self::quote_identifier(&s.table),
+            };
+        }
         let m = self.registry.model(model);
         let schema = m
             .and_then(|m| m.schema.as_ref())
@@ -137,6 +157,13 @@ impl<'a> PolicyCompiler<'a> {
     }
 
     fn column_name(&self, model: &str, field: &str) -> String {
+        if let Some(s) = self.side_ref(model) {
+            return s
+                .fields
+                .get(field)
+                .map(|f| f.column.clone())
+                .unwrap_or_else(|| field.to_string());
+        }
         self.registry
             .model(model)
             .and_then(|m| m.field(field))
@@ -348,6 +375,27 @@ impl<'a> PolicyCompiler<'a> {
                     parts.push(self.compile_quantifier(&assoc, q, &inner, table_ref, ctx)?);
                     continue;
                 }
+            }
+
+            // a side field (`ext.field`): the policy runs per table and
+            // cannot join, so it reads the side row in an EXISTS
+            if let Some(side) = self.registry.model(model).and_then(|m| m.side_of(&key)) {
+                let own = key
+                    .strip_prefix(&format!("{}.", side.name))
+                    .unwrap_or(&key)
+                    .to_string();
+                let alias = Self::quote_identifier(&ctx.next());
+                let mut inner = Map::new();
+                inner.insert(own, value.clone());
+                let side_model = format!("{model}.{}", side.name);
+                let cond = self.compile_where(&side_model, &Value::Object(inner), &alias, ctx)?;
+                parts.push(format!(
+                    "EXISTS (SELECT 1 FROM {} AS {alias} WHERE {alias}.{} = {table_ref}.{} AND {cond})",
+                    self.quote_model_table(&side_model),
+                    Self::quote_identifier(&side.key),
+                    Self::quote_identifier(&side.owner_key),
+                ));
+                continue;
             }
 
             let column = format!("{table_ref}.{}", self.col(model, &key));

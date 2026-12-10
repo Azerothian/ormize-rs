@@ -525,7 +525,28 @@ pub fn read_tags(
     if !ok {
         out = all_tags(registry);
     }
+    add_side_tags(registry, &mut out);
     out.into_iter().collect()
+}
+
+/// The tag of a side table ([`crate::side`]): `side:<schema>.<table>`
+/// (`side:<table>` unqualified).
+pub fn side_tag(side: &crate::side::SideTable) -> String {
+    match &side.schema {
+        Some(s) => format!("side:{s}.{}", side.table),
+        None => format!("side:{}", side.table),
+    }
+}
+
+/// Every tagged model's side tables: a read of a model reads its sides, a
+/// write of it may write them.
+fn add_side_tags(registry: &crate::model::Registry, out: &mut std::collections::BTreeSet<String>) {
+    let sides: Vec<String> = out
+        .iter()
+        .filter_map(|t| registry.model(t))
+        .flat_map(|m| m.sides.values().map(side_tag))
+        .collect();
+    out.extend(sides);
 }
 
 /// The tags a write on `model` can change: the model and everything its
@@ -552,6 +573,7 @@ pub fn write_tags(registry: &crate::model::Registry, model: &str) -> Vec<String>
             }
         }
     }
+    add_side_tags(registry, &mut out);
     out.into_iter().collect()
 }
 
