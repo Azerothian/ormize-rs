@@ -1676,15 +1676,25 @@ tagged model has RLS enabled.
 
 ### 15.1 Limits and writing
 
-- `CsvLimits { max_rows: 1000, max_bytes: 5 MiB, max_files: 10 }` by
-  default. `resolve_limits(instance, definition)`: no instance limits means
-  no CSV; a definition `false` opts out; an object overrides `maxRows` /
-  `maxBytes`.
+- `CsvLimits { max_rows: 1000, max_bytes: 5 MiB, max_files: 10,
+  max_columns: None, max_cell_bytes: None }` by default.
+  `resolve_limits(instance, definition)`: no instance limits means no CSV; a
+  definition `false` opts out; an object overrides `maxRows` / `maxBytes`.
+  `max_files`, `max_columns` and `max_cell_bytes` are instance-wide only.
 - `write_csv(columns, rows, delimiter, header)`: RFC 4180 quoting (a cell
   containing the delimiter, a quote, CR/LF, or leading/trailing whitespace
   is quoted), CRLF line ends, `\N` for NULL, an empty cell for an absent
   value, numbers as JS `String(n)`. The delimiter must be one character other
   than a quote or line break (`CSV_UNSUPPORTED`).
+- `write_csv_with(columns, rows, &CsvWriteOptions)` is `write_csv` with
+  options, each defaulting to `write_csv`'s behaviour: `delimiter`, `header`
+  (default `true`), `null` (`CsvNull::Marker` writes `\N`, `CsvNull::Empty`
+  an empty cell), `line_ending` (`LineEnding::CrLf` or `Lf`) and
+  `formula_guard` (default `false`). With the guard on, a cell (the header
+  included) starting with `=`, `+`, `-` or `@` after any leading whitespace,
+  or with a tab or CR, gets a leading `'` before it is quoted (OWASP CSV
+  injection; `is_formula`, `guard_formula`). A negative number is guarded
+  too.
 
 ### 15.2 Reading
 
@@ -1698,6 +1708,32 @@ wrappers. Rules: a byte count past `max_bytes` → `CSV_TOO_LARGE`; more than
 blank or repeated header → `CSV_HEADER`; no header → `CSV_HEADER`; parse
 failures → `CSV_PARSE` (or a plain error for csv-parse codes without the
 `CSV_` prefix). Cells: empty cells are omitted; `\N` is NULL.
+
+The same reader over other inputs and options (`CsvReadOptions { delimiter,
+null }`, defaulting to `read_csv`'s):
+
+- `read_csv_with(upload, limits, &options)`: the JSON upload value.
+- `read_csv_bytes(&[u8], limits, &options)`: bytes the caller holds.
+- `read_csv_reader(impl io::Read, limits, &options)`: read no further than
+  one byte past `max_bytes`; a read failure is `CSV_UNSUPPORTED`.
+
+With `null: CsvNull::Empty` every column is in the row, an empty cell
+(quoted or not) is NULL and `\N` is plain text.
+
+Caps, each off (`None`) by default: a record with more than `max_columns`
+fields (the header included) → `CSV_TOO_MANY_COLUMNS`; a cell longer than
+`max_cell_bytes` bytes once unquoted → `CSV_CELL_TOO_LONG` (with `row` and
+`column` in a data row, `Header column N is longer…` in the header). Both
+stop the parse where they occur.
+
+A read or limit `CsvError` carries the counts behind it in `detail()` (`CsvDetail`),
+so a caller can word its own message: `record` (the data row, 1-based, the
+header excluded), `line` (the input line, csv-parse's count), `fields` and
+`header_fields` (a record of the wrong length; `fields` for
+`CSV_TOO_MANY_COLUMNS`), and `limit` (`CSV_TOO_LARGE`, `CSV_TOO_MANY_ROWS`,
+`CSV_TOO_MANY_FILES`, `CSV_TOO_MANY_COLUMNS`, `CSV_CELL_TOO_LONG`). `row` is
+set only where gqlize sets it, as it goes on the wire; `data_row()` is `row`,
+else `detail().record`.
 
 ### 15.3 Headers and cells
 
@@ -1867,7 +1903,7 @@ the filter vocabulary with `$principal.<key>` values as settings
 | `OrmError` | Everything at runtime | `{ message: String, extensions: Option<Map> }`; `msg(..)`, `with_extensions(..)`; `Display` is the message. `Clone + PartialEq`. |
 | `DefinitionError` | Building a registry | `DefinitionError(String)` |
 | `RlsError` | `rls` (gqlize's `ScopeConfigurationError`) | `RlsError(String)` |
-| `CsvError` | `csv`, `write_csv`, `write_import` | `{ code, message, row, column, file, cause_code }`; `code` is `""` for a plain error (`is_plain`) |
+| `CsvError` | `csv`, `write_csv`, `write_import` | `{ code, message, row, column, file, cause_code, counts }`; `code` is `""` for a plain error (`is_plain`); `detail()` is the `CsvDetail { record, line, fields, header_fields, limit }` behind it (§15.2) |
 
 `OrmError::code()` reads a `code` extension. Codes ormize sets: `STALE`
 (§9.9), `FORBIDDEN_FIELD` (§11.3), `SIDE_NOT_INCLUDED` (§5.7).

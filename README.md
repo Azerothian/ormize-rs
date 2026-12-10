@@ -48,8 +48,12 @@ GraphQL-free model layer, over a pluggable database adapter:
   in Rust; opt-in refusal (`FORBIDDEN_FIELD`) of filters and sorts naming a
   denied field; **Postgres row-level security** policies, their DDL
   (`rls::generate_rls_sql`) and per-transaction settings.
-- **CSV.** csv-parse-compatible reading, header paths, uploads in one
-  transaction, multi-file imports with `@ref` tokens.
+- **CSV.** csv-parse-compatible reading (from an upload value, bytes or any
+  `io::Read`), header paths, uploads in one transaction, multi-file imports
+  with `@ref` tokens. Opt-in: NULL as an empty cell instead of `\N`, a
+  formula guard on export (OWASP CSV injection), `\n` line ends, caps on
+  columns and cell length; read and limit errors carry their counts (row,
+  line, field counts, limit) for callers to word.
 - **Read cache.** Pluggable store (`MemoryCacheStore` LRU), TTL, request
   merging, per-model invalidation tags.
 - **Dates.** Dates and times are [`time`](https://docs.rs/time) values
