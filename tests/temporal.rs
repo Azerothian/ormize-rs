@@ -2,9 +2,11 @@
 //! `date`, `time`), plus `uuid` / `numeric` / `jsonb`: written on create and
 //! update, read back, and filtered with every comparison operator.
 //!
-//! The SeaORM entity takes each chrono type SeaORM maps a column to
-//! (`DateTimeWithTimeZone`, `DateTimeUtc`, `DateTime`, `Date`, `Time`): a
-//! value of the wrong flavour made SeaORM's `ActiveModel::set` panic. The
+//! The SeaORM entity takes each `time` type SeaORM maps a column to
+//! (`OffsetDateTime`, `PrimitiveDateTime`, `Date`, `Time`) and, with the
+//! `chrono` feature, a second one each chrono type (`DateTimeWithTimeZone`,
+//! `DateTimeUtc`, `DateTime`, `Date`, `Time`): a value of the wrong flavour
+//! made SeaORM's `ActiveModel::set` panic. The
 //! writes run on SQLite always; on Postgres with `ORMIZE_PG_A` (and the
 //! Diesel adapter with `ORMIZE_PG_B`), where the filters run too: a filter
 //! value bound as text failed there (`operator does not exist: timestamp
@@ -24,6 +26,36 @@ use serde_json::{json, Value};
 mod common;
 
 mod booking {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "bookings")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub label: String,
+        pub starts_at: TimeDateTimeWithTimeZone,
+        pub ends_at: Option<TimeDateTimeWithTimeZone>,
+        pub noted_at: Option<TimeDateTime>,
+        pub day: Option<TimeDate>,
+        pub at: Option<TimeTime>,
+        pub ref_id: Option<Uuid>,
+        pub amount: Option<Decimal>,
+        #[sea_orm(column_type = "JsonBinary")]
+        pub meta: Option<Json>,
+        pub created_at: TimeDateTimeWithTimeZone,
+        pub updated_at: TimeDateTimeWithTimeZone,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// The same entity in chrono types.
+#[cfg(feature = "chrono")]
+mod chrono_booking {
     use sea_orm::entity::prelude::*;
 
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -69,6 +101,26 @@ impl Regs {
 }
 
 fn registry() -> Regs {
+    regs(
+        ormize::Models::new()
+            .model(ormize::describe::<booking::Entity>("Booking"))
+            .registry()
+            .expect("registry"),
+    )
+}
+
+/// `Booking` from the chrono entity.
+#[cfg(feature = "chrono")]
+fn chrono_registry() -> Regs {
+    regs(
+        ormize::Models::new()
+            .model(ormize::describe::<chrono_booking::Entity>("Booking"))
+            .registry()
+            .expect("registry"),
+    )
+}
+
+fn regs(booking: Registry) -> Regs {
     let defs: Vec<Definition> = serde_json::from_value(json!([{
         "name": "Slot",
         "define": {
@@ -81,10 +133,7 @@ fn registry() -> Regs {
     }]))
     .expect("definitions");
     Regs {
-        booking: ormize::Models::new()
-            .model(ormize::describe::<booking::Entity>("Booking"))
-            .registry()
-            .expect("registry"),
+        booking,
         slot: Registry::new(defs).expect("registry"),
     }
 }
@@ -495,6 +544,54 @@ async fn filters(regs: &Regs, pool: &Pool) {
     assert!(!err.message.is_empty());
 }
 
+/// Date comparisons on SQLite, which compares the stored text: a filter's
+/// value is bound in the spelling the column was written in, whichever
+/// path (an entity's or ormize's statements) wrote it.
+#[cfg(feature = "sqlite")]
+async fn sqlite_filters(regs: &Regs, pool: &Pool) {
+    for model in ["Booking", "Slot"] {
+        for (where_, want) in [
+            (
+                json!({ "startsAt": { "lt": "2024-03-02T00:00:00.000Z" } }),
+                vec!["a"],
+            ),
+            (
+                json!({ "startsAt": { "lte": "2024-03-02T10:00:00+10:00" } }),
+                vec!["a", "b"],
+            ),
+            (
+                json!({ "startsAt": { "eq": "2024-03-01T10:00:00+10:00" } }),
+                vec!["a"],
+            ),
+            (
+                json!({ "startsAt": { "in": ["2024-03-01T00:00:00Z", "2024-03-03T10:00:00Z"] } }),
+                vec!["a", "c"],
+            ),
+            (json!({ "day": { "gte": "2024-03-02" } }), vec!["b", "c"]),
+            (json!({ "at": { "eq": "09:30:00" } }), vec!["a"]),
+            (json!({ "at": { "lt": "09:30" } }), vec!["c"]),
+        ] {
+            assert_eq!(
+                labels(regs, pool, model, where_.clone()).await,
+                want,
+                "{model} where {where_}"
+            );
+        }
+    }
+    let n = Reader::new(&regs.booking, pool.backend())
+        .count(
+            &**pool,
+            "Booking",
+            &ListQuery {
+                where_: Some(json!({ "notedAt": { "gte": "2024-03-02T01:00:00Z" } })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("count");
+    assert_eq!(n, 2);
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn every_date_flavour_is_written_on_sqlite() {
@@ -502,6 +599,7 @@ async fn every_date_flavour_is_written_on_sqlite() {
     let pool = common::sqlite_pool(&db.0).await;
     let regs = registry();
     writes(&regs, &pool).await;
+    sqlite_filters(&regs, &pool).await;
     // equality on the stored spelling still works
     assert_eq!(
         labels(
@@ -513,6 +611,59 @@ async fn every_date_flavour_is_written_on_sqlite() {
         .await,
         vec!["b"]
     );
+    // SQLite stores dates as the text it stored when they were chrono values
+    // (sqlx's spelling), so older databases filter and sort the same
+    use ormize::adapter::{ColumnSpec, Stmt};
+    use sea_query::ColumnType as T;
+    let cols = [
+        ColumnSpec::new("s", T::Text),
+        ColumnSpec::new("d", T::Text),
+        ColumnSpec::new("t", T::Text),
+    ];
+    let rows = pool
+        .query(
+            Stmt::raw(
+                "SELECT CAST(starts_at AS TEXT) AS s, CAST(day AS TEXT) AS d, \
+                 CAST(at AS TEXT) AS t FROM \"Slots\" ORDER BY id",
+            ),
+            &cols,
+        )
+        .await
+        .expect("raw");
+    let text = |v: &sea_query::Value| match v {
+        sea_query::Value::String(s) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        rows[0].iter().map(text).collect::<Vec<_>>(),
+        [
+            Some("2024-03-01 00:00:00".to_string()),
+            Some("2024-03-01".to_string()),
+            Some("09:30:00".to_string())
+        ]
+    );
+    let slot = Reader::new(&regs.slot, pool.backend())
+        .list(
+            &*pool,
+            "Slot",
+            &ListQuery {
+                where_: Some(json!({ "startsAt": { "lt": "2024-03-02T00:00:00Z" } })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("filter");
+    assert_eq!(slot.len(), 1);
+
+    // the chrono entity
+    #[cfg(feature = "chrono")]
+    {
+        let db = common::TempDb::new("temporal-chrono");
+        let pool = common::sqlite_pool(&db.0).await;
+        let regs = chrono_registry();
+        writes(&regs, &pool).await;
+        sqlite_filters(&regs, &pool).await;
+    }
 }
 
 /// The Postgres URL with its sessions in a non-UTC zone.
@@ -545,6 +696,20 @@ async fn every_date_flavour_is_written_and_filtered_on_postgres() {
     let regs = registry();
     let sea = writes(&regs, &pool).await;
     filters(&regs, &pool).await;
+    // the chrono entity, on the same columns
+    #[cfg(feature = "chrono")]
+    {
+        for t in ["bookings", "Slots"] {
+            pool.execute(ormize::adapter::Stmt::raw(format!(
+                "DROP TABLE IF EXISTS \"{t}\""
+            )))
+            .await
+            .expect("drop");
+        }
+        let regs = chrono_registry();
+        assert_eq!(writes(&regs, &pool).await, sea);
+        filters(&regs, &pool).await;
+    }
 
     // the Diesel adapter: the definition model (an entity needs SeaORM)
     #[cfg(feature = "diesel")]

@@ -160,26 +160,23 @@ pub fn to_db_value(t: &ColumnType, v: &Value) -> Result<DbValue, OrmError> {
                     .ok_or_else(|| bad(t, v))?,
             )
         }),
-        ColumnType::DateTime | ColumnType::Timestamp => DbValue::ChronoDateTime(if null {
+        ColumnType::DateTime | ColumnType::Timestamp => DbValue::TimeDateTime(if null {
             None
         } else {
-            Some(
-                parse_datetime(&text().ok_or_else(|| bad(t, v))?)
-                    .ok_or_else(|| bad(t, v))?
-                    .naive_utc(),
-            )
+            let d = parse_datetime(&text().ok_or_else(|| bad(t, v))?).ok_or_else(|| bad(t, v))?;
+            Some(time::PrimitiveDateTime::new(d.date(), d.time()))
         }),
-        ColumnType::TimestampWithTimeZone => DbValue::ChronoDateTimeUtc(if null {
+        ColumnType::TimestampWithTimeZone => DbValue::TimeDateTimeWithTimeZone(if null {
             None
         } else {
             Some(parse_datetime(&text().ok_or_else(|| bad(t, v))?).ok_or_else(|| bad(t, v))?)
         }),
-        ColumnType::Date => DbValue::ChronoDate(if null {
+        ColumnType::Date => DbValue::TimeDate(if null {
             None
         } else {
             Some(parse_date(&text().ok_or_else(|| bad(t, v))?).ok_or_else(|| bad(t, v))?)
         }),
-        ColumnType::Time => DbValue::ChronoTime(if null {
+        ColumnType::Time => DbValue::TimeTime(if null {
             None
         } else {
             Some(parse_time(&text().ok_or_else(|| bad(t, v))?).ok_or_else(|| bad(t, v))?)
@@ -201,79 +198,32 @@ pub fn to_db_value(t: &ColumnType, v: &Value) -> Result<DbValue, OrmError> {
     })
 }
 
-/// Parse a date-time as JavaScript's `new Date(string)` would accept it.
-pub fn parse_datetime(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-    if let Ok(d) = DateTime::parse_from_rfc3339(s) {
-        return Some(d.with_timezone(&Utc));
-    }
-    for f in ["%Y-%m-%d %H:%M:%S%.f %:z", "%Y-%m-%d %H:%M:%S%.f%:z"] {
-        if let Ok(d) = DateTime::parse_from_str(s, f) {
-            return Some(d.with_timezone(&Utc));
-        }
-    }
-    for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(d) = NaiveDateTime::parse_from_str(s, f) {
-            return Some(d.and_utc());
-        }
-    }
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .ok()
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|d| d.and_utc())
-}
-
-/// A `DATEONLY` value: `2024-02-29`, or the date part of a date-time
-/// (`2024-02-29T10:00:00Z`, as written).
-pub fn parse_date(s: &str) -> Option<chrono::NaiveDate> {
-    use chrono::NaiveDate;
-    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok().or_else(|| {
-        let (d, rest) = (s.get(..10)?, s.get(10..)?);
-        if !rest.starts_with(['T', ' ']) {
-            return None;
-        }
-        NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
-    })
-}
-
-/// A `TIME` value: `09:30`, `09:30:00` or `09:30:00.250`.
-pub fn parse_time(s: &str) -> Option<chrono::NaiveTime> {
-    use chrono::NaiveTime;
-    NaiveTime::parse_from_str(s, "%H:%M:%S%.f")
-        .or_else(|_| NaiveTime::parse_from_str(s, "%H:%M"))
-        .ok()
-}
+pub use crate::dates::{parse_date, parse_datetime, parse_time};
 
 /// The other spellings of a date-time value (or of a typed `NULL`): SeaORM
-/// maps a timestamp column to one of several chrono types
-/// (`DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal`, `DateTime`)
-/// and its `ActiveModel` only takes the variant of the field's own type, so
-/// the entity tries these in turn. A time-zone-aware value is the same
-/// instant in UTC; a naive one is read as UTC.
+/// maps a timestamp column to `TimeDateTimeWithTimeZone` or `TimeDateTime`
+/// (and, with the `chrono` feature, to one of several chrono types:
+/// `DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal`, `DateTime`), and
+/// its `ActiveModel` only takes the variant of the field's own type, so the
+/// entity tries these in turn. A time-zone-aware value is the same instant
+/// in UTC; a naive one is read as UTC.
 pub fn flavours(v: &DbValue) -> Vec<DbValue> {
-    use chrono::{FixedOffset, Local, NaiveDateTime, Utc};
-    let instant: Option<Option<chrono::DateTime<Utc>>> = match v {
-        DbValue::ChronoDateTimeUtc(d) => Some(*d),
-        DbValue::ChronoDateTime(d) => Some(d.map(|d: NaiveDateTime| d.and_utc())),
-        DbValue::ChronoDateTimeWithTimeZone(d) => Some(d.map(|d| d.to_utc())),
-        DbValue::ChronoDateTimeLocal(d) => Some(d.map(|d| d.to_utc())),
-        _ => None,
-    };
-    if let Some(d) = instant {
-        let utc = FixedOffset::east_opt(0).expect("UTC");
-        return vec![
-            DbValue::ChronoDateTimeWithTimeZone(d.map(|d| d.with_timezone(&utc))),
-            DbValue::ChronoDateTimeUtc(d),
-            DbValue::ChronoDateTime(d.map(|d| d.naive_utc())),
-            DbValue::ChronoDateTimeLocal(d.map(|d| d.with_timezone(&Local))),
-        ]
-        .into_iter()
-        .filter(|x| x != v)
-        .collect();
+    if let Some(d) = crate::dates::instant(v) {
+        let out = vec![
+            DbValue::TimeDateTimeWithTimeZone(d),
+            DbValue::TimeDateTime(d.map(|d| time::PrimitiveDateTime::new(d.date(), d.time()))),
+        ];
+        #[cfg(feature = "chrono")]
+        let out = [out, crate::dates::chrono_compat::flavours(d)].concat();
+        return out.into_iter().filter(|x| x != v).collect();
+    }
+    #[cfg(feature = "chrono")]
+    if let Some(c) = crate::dates::chrono_compat::of_plain(&crate::dates::canonical(v.clone())) {
+        return vec![c];
     }
     if crate::adapter::is_null(v) {
         // a `NULL` of one type is not a `NULL` of another to SeaORM
-        return [
+        let out: Vec<DbValue> = [
             ColumnType::Boolean,
             ColumnType::TinyInteger,
             ColumnType::SmallInteger,
@@ -297,24 +247,22 @@ pub fn flavours(v: &DbValue) -> Vec<DbValue> {
         ]
         .iter()
         .map(null_of)
-        .chain([
-            DbValue::ChronoDateTimeWithTimeZone(None),
-            DbValue::ChronoDateTimeLocal(None),
-        ])
-        .filter(|x| x != v)
         .collect();
+        #[cfg(feature = "chrono")]
+        let out = [out, crate::dates::chrono_compat::nulls()].concat();
+        return out.into_iter().filter(|x| x != v).collect();
     }
     vec![]
 }
 
 /// `Date#toISOString()`.
-pub fn iso(d: &chrono::DateTime<chrono::Utc>) -> String {
-    d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+pub fn iso(d: time::OffsetDateTime) -> String {
+    crate::dates::iso(d)
 }
 
 /// A SeaORM value as JSON (what Sequelize would have handed gqlize).
 pub fn from_db_value(v: DbValue) -> Value {
-    match v {
+    match crate::dates::canonical(v) {
         DbValue::Bool(b) => b.map(Value::Bool).unwrap_or(Value::Null),
         DbValue::TinyInt(i) => i.map(Value::from).unwrap_or(Value::Null),
         DbValue::SmallInt(i) => i.map(Value::from).unwrap_or(Value::Null),
@@ -345,22 +293,18 @@ pub fn from_db_value(v: DbValue) -> Value {
         DbValue::Uuid(u) => u
             .map(|u| Value::String(u.to_string()))
             .unwrap_or(Value::Null),
-        DbValue::ChronoDate(d) => d
-            .map(|d| Value::String(d.format("%Y-%m-%d").to_string()))
+        DbValue::TimeDate(d) => d
+            .map(|d| Value::String(crate::dates::date(d)))
             .unwrap_or(Value::Null),
-        DbValue::ChronoTime(t) => t
-            .map(|t| Value::String(t.format("%H:%M:%S").to_string()))
+        DbValue::TimeTime(t) => t
+            .map(|t| Value::String(crate::dates::time_of_day(t)))
             .unwrap_or(Value::Null),
-        DbValue::ChronoDateTime(d) => d
-            .map(|d| Value::String(iso(&d.and_utc())))
+        DbValue::TimeDateTime(d) => d
+            .map(|d| Value::String(iso(d.assume_utc())))
             .unwrap_or(Value::Null),
-        DbValue::ChronoDateTimeUtc(d) => d.map(|d| Value::String(iso(&d))).unwrap_or(Value::Null),
-        DbValue::ChronoDateTimeLocal(d) => d
-            .map(|d| Value::String(iso(&d.to_utc())))
-            .unwrap_or(Value::Null),
-        DbValue::ChronoDateTimeWithTimeZone(d) => d
-            .map(|d| Value::String(iso(&d.to_utc())))
-            .unwrap_or(Value::Null),
+        DbValue::TimeDateTimeWithTimeZone(d) => {
+            d.map(|d| Value::String(iso(d))).unwrap_or(Value::Null)
+        }
         other => Value::String(format!("{other:?}")),
     }
 }
@@ -446,10 +390,10 @@ pub fn null_of(t: &ColumnType) -> DbValue {
         ColumnType::Decimal(_) | ColumnType::Money(_) => DbValue::Decimal(None),
         ColumnType::Json | ColumnType::JsonBinary => DbValue::Json(None),
         ColumnType::Uuid => DbValue::Uuid(None),
-        ColumnType::DateTime | ColumnType::Timestamp => DbValue::ChronoDateTime(None),
-        ColumnType::TimestampWithTimeZone => DbValue::ChronoDateTimeUtc(None),
-        ColumnType::Date => DbValue::ChronoDate(None),
-        ColumnType::Time => DbValue::ChronoTime(None),
+        ColumnType::DateTime | ColumnType::Timestamp => DbValue::TimeDateTime(None),
+        ColumnType::TimestampWithTimeZone => DbValue::TimeDateTimeWithTimeZone(None),
+        ColumnType::Date => DbValue::TimeDate(None),
+        ColumnType::Time => DbValue::TimeTime(None),
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob => DbValue::Bytes(None),
         _ => DbValue::String(None),
     }

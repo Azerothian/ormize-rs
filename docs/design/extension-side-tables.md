@@ -211,19 +211,14 @@ can gain a field without breaking it (item 6 had to drop a
   conformance suite against the path dependency, move its pin;
 - then mark the structs `#[non_exhaustive]` so the next field is additive.
 
-## 10. Not done in this stack: `chrono` → `time` / `jiff`
+## 10. `chrono` → `time`: done after this note
 
-Considered and left out: not cheap. `chrono` is not an incidental
-dependency here; it is the value type of every date and time ormize reads
-or writes. sea-query's `Value::ChronoDate*` variants carry dates through
-`convert.rs` (`to_db_value`, `from_db_value`, `parse_datetime`), the
-adapters' `coerce` and `is_null`, the SeaORM adapter (`with-chrono`) and
-the Diesel adapter (`diesel/chrono`). A `time` / `jiff` build means a
-feature that swaps sea-query's `with-chrono` for its `with-time` or
-`with-jiff` (both exist in sea-query 1.0), a second set of conversions
-selected by `cfg` (different `Value` variants), the matching SeaORM and
-Diesel features (Diesel 2.4 has both `time` and `jiff`; SeaORM 2.0 has
-`with-time` but no `jiff`, so `time` is the one that covers both
-adapters), and the date tests run under each. Until
-then, core's `deny.toml` needs `ormize` in the `chrono` wrappers list (its
-§4 item 3).
+First left out of this stack as not cheap; since done on its own branch
+(`ormize/time`, stacked on this one). Dates are `time` values throughout
+(`ormize::dates`, specification §6.2). chrono stays, as the default feature
+`chrono`, for SeaORM entities with chrono fields (gqlize-rs's tests have
+one); `default-features = false` without it gives a build with no chrono in
+ormize's dependency graph, so core's `deny.toml` needs no `ormize` entry in
+its `chrono` wrappers list. `jiff` is not offered: SeaORM 2.0 has
+`with-time` but no `with-jiff`, so `time` is the one type both adapters
+share.

@@ -755,8 +755,8 @@ mod sea_orm_entities {
             pub id: i32,
             pub name: String,
             pub price: Option<Decimal>,
-            pub created_at: DateTime,
-            pub updated_at: DateTime,
+            pub created_at: TimeDateTime,
+            pub updated_at: TimeDateTime,
         }
 
         #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

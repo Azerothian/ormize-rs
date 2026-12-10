@@ -215,8 +215,10 @@ pub fn db_error(raw: &str, db_message: Option<String>) -> OrmError {
 /// for a type.
 pub fn coerce(ty: &ColumnType, v: SqlValue) -> SqlValue {
     use crate::convert::{null_of, parse_datetime};
+    use time::{PrimitiveDateTime, UtcOffset};
     use ColumnType as T;
     use SqlValue as V;
+    let v = crate::dates::canonical(v);
 
     let int = |v: &V| -> Option<i64> {
         match v {
@@ -304,35 +306,34 @@ pub fn coerce(ty: &ColumnType, v: SqlValue) -> SqlValue {
             V::Bytes(Some(b)) => uuid::Uuid::from_slice(&b).ok(),
             other => text(other).and_then(|s| s.parse().ok()),
         }),
-        T::DateTime | T::Timestamp => V::ChronoDateTime(match v {
-            V::ChronoDateTime(d) => d,
-            V::ChronoDateTimeUtc(d) => d.map(|d| d.naive_utc()),
-            V::ChronoDateTimeWithTimeZone(d) => d.map(|d| d.naive_utc()),
-            V::ChronoDate(d) => d.and_then(|d| d.and_hms_opt(0, 0, 0)),
-            other => text(other).and_then(|s| parse_datetime(&s).map(|d| d.naive_utc())),
+        T::DateTime | T::Timestamp => V::TimeDateTime(match v {
+            V::TimeDateTime(d) => d,
+            V::TimeDateTimeWithTimeZone(d) => d.map(|d| {
+                let d = d.to_offset(UtcOffset::UTC);
+                PrimitiveDateTime::new(d.date(), d.time())
+            }),
+            V::TimeDate(d) => d.map(|d| d.midnight()),
+            other => text(other).and_then(|s| {
+                parse_datetime(&s).map(|d| PrimitiveDateTime::new(d.date(), d.time()))
+            }),
         }),
-        T::TimestampWithTimeZone => V::ChronoDateTimeUtc(match v {
-            V::ChronoDateTimeUtc(d) => d,
-            V::ChronoDateTime(d) => d.map(|d| d.and_utc()),
-            V::ChronoDateTimeWithTimeZone(d) => d.map(|d| d.to_utc()),
+        T::TimestampWithTimeZone => V::TimeDateTimeWithTimeZone(match v {
+            V::TimeDateTimeWithTimeZone(d) => d.map(|d| d.to_offset(UtcOffset::UTC)),
+            V::TimeDateTime(d) => d.map(PrimitiveDateTime::assume_utc),
             other => text(other).and_then(|s| parse_datetime(&s)),
         }),
-        T::Date => V::ChronoDate(match v {
-            V::ChronoDate(d) => d,
-            V::ChronoDateTime(d) => d.map(|d| d.date()),
-            V::ChronoDateTimeUtc(d) => d.map(|d| d.date_naive()),
-            other => text(other).and_then(|s| {
-                chrono::NaiveDate::parse_from_str(s.get(..10).unwrap_or(&s), "%Y-%m-%d").ok()
-            }),
+        T::Date => V::TimeDate(match v {
+            V::TimeDate(d) => d,
+            V::TimeDateTime(d) => d.map(|d| d.date()),
+            V::TimeDateTimeWithTimeZone(d) => d.map(|d| d.to_offset(UtcOffset::UTC).date()),
+            other => {
+                text(other).and_then(|s| crate::convert::parse_date(s.get(..10).unwrap_or(&s)))
+            }
         }),
-        T::Time => V::ChronoTime(match v {
-            V::ChronoTime(t) => t,
-            V::ChronoDateTime(d) => d.map(|d| d.time()),
-            other => text(other).and_then(|s| {
-                chrono::NaiveTime::parse_from_str(&s, "%H:%M:%S%.f")
-                    .or_else(|_| chrono::NaiveTime::parse_from_str(&s, "%H:%M"))
-                    .ok()
-            }),
+        T::Time => V::TimeTime(match v {
+            V::TimeTime(t) => t,
+            V::TimeDateTime(d) => d.map(|d| d.time()),
+            other => text(other).and_then(|s| crate::convert::parse_time(&s)),
         }),
         T::Binary(_) | T::VarBinary(_) | T::Blob => V::Bytes(match v {
             V::Bytes(b) => b,
@@ -362,14 +363,14 @@ pub fn is_null(v: &SqlValue) -> bool {
         V::Char(x) => x.is_none(),
         V::Bytes(x) => x.is_none(),
         V::Json(x) => x.is_none(),
-        V::ChronoDate(x) => x.is_none(),
-        V::ChronoTime(x) => x.is_none(),
-        V::ChronoDateTime(x) => x.is_none(),
-        V::ChronoDateTimeUtc(x) => x.is_none(),
-        V::ChronoDateTimeLocal(x) => x.is_none(),
-        V::ChronoDateTimeWithTimeZone(x) => x.is_none(),
+        V::TimeDate(x) => x.is_none(),
+        V::TimeTime(x) => x.is_none(),
+        V::TimeDateTime(x) => x.is_none(),
+        V::TimeDateTimeWithTimeZone(x) => x.is_none(),
         V::Uuid(x) => x.is_none(),
         V::Decimal(x) => x.is_none(),
+        #[cfg(feature = "chrono")]
+        other if crate::dates::chrono_compat::is_null(other) == Some(true) => true,
         _ => false,
     }
 }

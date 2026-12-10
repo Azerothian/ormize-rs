@@ -9,14 +9,14 @@ repository = "https://github.com/Azerothian/ormize-rs"
 publish = false
 
 [features]
-default = ["sea-orm", "sqlite"]
+default = ["sea-orm", "sqlite", "chrono"]
 # adapters
 sea-orm = ["dep:sea-orm"]
 diesel = [
     "dep:diesel",
     "dep:diesel-async",
     "dep:bigdecimal",
-    "diesel/chrono",
+    "diesel/time",
     "diesel/serde_json",
     "diesel/uuid",
     "diesel/numeric",
@@ -28,17 +28,23 @@ diesel = [
 sqlite = ["sea-orm?/sqlx-sqlite", "diesel?/sqlite", "diesel-async?/sqlite"]
 postgres = ["sea-orm?/sqlx-postgres", "sea-orm?/runtime-tokio-rustls", "diesel-async?/postgres"]
 mysql = ["sea-orm?/sqlx-mysql", "sea-orm?/runtime-tokio-rustls", "diesel-async?/mysql"]
+# chrono values too: SeaORM entities with chrono fields, and chrono
+# `sea_query::Value`s handed in. Dates are `time` either way; on by default
+# for compatibility, off (`default-features = false`) for a build with no
+# chrono in it.
+chrono = ["dep:chrono", "sea-query/with-chrono", "sea-orm?/with-chrono"]
 
 [dependencies]
-sea-query = { version = "~1.0.0", default-features = false, features = ["thread-safe", "backend-mysql", "backend-postgres", "backend-sqlite", "with-json", "with-chrono", "with-rust_decimal", "with-uuid"] }
-sea-orm = { version = "2.0.4", optional = true, default-features = false, features = ["runtime-tokio", "macros", "with-json", "with-chrono", "with-rust_decimal", "with-uuid"] }
+sea-query = { version = "~1.0.0", default-features = false, features = ["thread-safe", "backend-mysql", "backend-postgres", "backend-sqlite", "with-json", "with-time", "with-rust_decimal", "with-uuid"] }
+sea-orm = { version = "2.0.4", optional = true, default-features = false, features = ["runtime-tokio", "macros", "with-json", "with-time", "with-rust_decimal", "with-uuid"] }
 diesel = { version = "2.4", optional = true, default-features = false }
 diesel-async = { version = "0.10", optional = true, default-features = false }
 bigdecimal = { version = "0.4", optional = true }
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+time = { version = "0.3.36", default-features = false, features = ["std"] }
+chrono = { version = "0.4", optional = true, default-features = false, features = ["std", "clock"] }
 rust_decimal = "1"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11"
