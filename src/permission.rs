@@ -120,6 +120,15 @@ pub trait Permission: Send + Sync {
     fn has_scope(&self) -> bool {
         false
     }
+    /// Refuse, rather than run, a write whose client filter (root or
+    /// nested) names a field or relationship [`Self::field`] /
+    /// [`Self::relationship`] denies ([`check_where`]). Off by default: a
+    /// projection that builds its schema from the gates never lets a client
+    /// name one. A [`crate::read::Reader`] checks whenever it is given a
+    /// permission ([`crate::read::Reader::permission`]).
+    fn refuse_denied_fields(&self) -> bool {
+        false
+    }
 }
 
 /// The mutation kinds of `isMutationAllowed`.
@@ -146,6 +155,14 @@ impl<'a> Gates<'a> {
         self.0.is_none_or(|p| p.mutation(model))
     }
     /// `isFieldAllowed`: `id` is always allowed.
+    ///
+    /// This is gqlize's rule (utilize `gate.ts`), kept on purpose: `id` is a
+    /// model's Relay identity, which every object type keeps whatever the
+    /// bag says, and the conformance goldens depend on it. It goes by name:
+    /// it exempts a field called `id` (Sequelize's default key), not a
+    /// primary key of another name, which the bag can deny like any field.
+    /// [`check_where`] / [`check_order`] follow the same rule, so a field a
+    /// projection shows can always be filtered and sorted on.
     pub fn field(&self, model: &str, field: &str) -> bool {
         field == "id" || self.0.is_none_or(|p| p.field(model, field))
     }
@@ -204,6 +221,117 @@ impl<'a> Gates<'a> {
     pub fn mutation_csv(&self, model: &str) -> bool {
         self.0.is_none_or(|p| p.mutation_csv(model))
     }
+}
+
+// ----- refusing denied fields in filters and sorts ---------------------------
+
+/// [`crate::OrmError::code`] of a filter, sort or keyset cursor that names a
+/// field (or relationship) the permission denies: refused (a 403), never
+/// silently dropped. Extensions: `model`, `field`, `use` (`filter` /
+/// `sort`).
+pub const FORBIDDEN_FIELD: &str = "FORBIDDEN_FIELD";
+
+/// The [`FORBIDDEN_FIELD`] error.
+pub fn forbidden_field(model: &str, field: &str, use_: &str) -> crate::OrmError {
+    let mut ext = Map::new();
+    ext.insert("code".into(), Value::from(FORBIDDEN_FIELD));
+    ext.insert("model".into(), Value::from(model));
+    ext.insert("field".into(), Value::from(field));
+    ext.insert("use".into(), Value::from(use_));
+    crate::OrmError::with_extensions(
+        format!("Not permitted: `{model}.{field}` cannot be used in a {use_}."),
+        ext,
+    )
+}
+
+/// Refuse a portable `where` on `model` that names a field
+/// ([`Gates::field`]) or relationship ([`Gates::relationship`]) the gates
+/// deny, through `and` / `or` / `not` and into relationship quantifiers
+/// (checked against their target). An exposed method's `where: "column"` is
+/// checked as its column. Custom `where` operators (model code) and scope
+/// markers (`__via`) are not client fields and are let through; so are keys
+/// the filter compiler will reject anyway.
+pub fn check_where(
+    registry: &crate::Registry,
+    gates: Gates<'_>,
+    model: &str,
+    where_: &Value,
+) -> Result<(), crate::OrmError> {
+    let Some(m) = registry.model(model) else {
+        return Ok(());
+    };
+    let Value::Object(o) = where_ else {
+        return Ok(());
+    };
+    for (key, v) in o {
+        match key.as_str() {
+            "and" | "or" => {
+                let items = match v {
+                    Value::Array(a) => a.iter().collect(),
+                    other => vec![other],
+                };
+                for item in items {
+                    check_where(registry, gates, model, item)?;
+                }
+                continue;
+            }
+            "not" if m.field("not").is_none() => {
+                check_where(registry, gates, model, v)?;
+                continue;
+            }
+            "__via" => continue,
+            _ => {}
+        }
+        if m.field(key).is_some() {
+            if !gates.field(model, key) {
+                return Err(forbidden_field(model, key, "filter"));
+            }
+            continue;
+        }
+        if let Some(a) = m.associations.get(key) {
+            if !gates.relationship(model, key, &a.target) {
+                return Err(forbidden_field(model, key, "filter"));
+            }
+            if let Some((_, inner)) = crate::filter::parse_quantifier(v) {
+                check_where(registry, gates, &a.target, &Value::Object(inner.clone()))?;
+            }
+            continue;
+        }
+        let declared = m
+            .definition
+            .expose
+            .instance_methods
+            .query
+            .get(key)
+            .and_then(|d| d.where_.as_ref());
+        if let Some(Value::String(column)) = declared {
+            if m.field(column).is_some() && !gates.field(model, column) {
+                return Err(forbidden_field(model, column, "filter"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an order on `model` that sorts by a field the gates deny (an
+/// exposed method's `orderBy` is checked as the fields it stands for). The
+/// primary key tiebreaker ormize appends is not the client's and is not
+/// checked.
+pub fn check_order(
+    registry: &crate::Registry,
+    gates: Gates<'_>,
+    model: &str,
+    order: &[(String, bool)],
+) -> Result<(), crate::OrmError> {
+    let Some(m) = registry.model(model) else {
+        return Ok(());
+    };
+    for (field, _) in crate::read::expand_order(m, order) {
+        if m.field(&field).is_some() && !gates.field(model, &field) {
+            return Err(forbidden_field(model, &field, "sort"));
+        }
+    }
+    Ok(())
 }
 
 // ----- the role-based compiler (utilize permissions.ts) ----------------------

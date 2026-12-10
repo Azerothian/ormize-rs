@@ -480,10 +480,10 @@ pub fn read_tags(
 ) -> Vec<String> {
     let mut out = std::collections::BTreeSet::new();
     out.insert(model.to_string());
-    let mut ok = q
-        .where_
-        .as_ref()
-        .is_none_or(|w| where_tags(registry, model, w, &mut out));
+    let mut ok = [&q.where_, &q.scope_where]
+        .into_iter()
+        .flatten()
+        .all(|w| where_tags(registry, model, w, &mut out));
     if let Some(m) = registry.model(model) {
         for r in &q.required {
             match m.associations.get(&r.relationship) {
