@@ -828,7 +828,9 @@ mod mysql {
                 time::PrimitiveDateTime::new(d.date(), d.time())
             })),
             V::Json(x) => q.bind::<Nullable<Text>, _>(x.map(|j| j.to_string())),
-            V::Uuid(x) => q.bind::<Nullable<Text>, _>(x.map(|u| u.to_string())),
+            // a UUID column is `binary(16)` on MySQL (sea-query's DDL), and
+            // sqlx binds a UUID's 16 bytes: so does this
+            V::Uuid(x) => q.bind::<Nullable<Binary>, _>(x.map(|u| u.as_bytes().to_vec())),
             V::Decimal(x) => q.bind::<Nullable<Numeric>, _>(x.map(decimal_to_big)),
         })
     }
