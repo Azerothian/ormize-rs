@@ -506,6 +506,126 @@ table lives in its source model's schema
 Schemas are a Postgres feature first; on MySQL a schema is a database, on
 SQLite an attached database.
 
+### 5.7 Side tables (`side`)
+
+A **side table** holds more fields of a model in a table of its own, keyed
+1:1 on the owner's primary key, usually in another schema and owned by
+another plugin (`docs/design/extension-side-tables.md`):
+
+```text
+billing.invoices                   the owner's table
+reports.billing__invoice__ext      side `reports` (id = billing.invoices.id)
+crm.billing__invoice__ext          side `crm`
+```
+
+**Declaring.** `options.sides` in a `Definition` (`SideDefinition`:
+`schema`, `table`, `key` (default: the owner's primary key column),
+`define` (fields, as a definition's), `softDelete`, `version`, `rls`), or
+`ModelExtension::side_table(SideTable::new(name, table).schema(..).column(..))`
+for a plugin. Diesel-described models are `Definition`s and take
+`options.sides`; a SeaORM entity takes a side through an extension.
+
+**Model.** `Model::sides: IndexMap<String, SideTable>`. Every side field is
+a field of the model, `<side>.<field>` (`reports.category`), in
+`Model::fields` with `FieldMeta::side = Some("reports")` and `column` the
+side's own column; side fields come after the owner's (after foreign keys).
+So everything that resolves fields by name (filters, order, keyset cursors,
+inputs, gates, CSV columns) sees them as fields; only column references know
+where they live (`Model::column_ref(field)`: the owner's
+`schema.table.column`, or `"<side>"."<side>.<column>"`). The registry
+refuses: a side name containing `.`, `?`, `[` or `]`, equal to a field, a
+relationship (a CSV header could not tell them apart) or the owner's table;
+a composite owner key; a side field that is a key, a geometry column, or
+uses the side's key, version or soft-delete column; `softDelete` on a
+non-paranoid owner; `version` on an unversioned owner.
+
+**Reads.** A model with sides runs through `TableEntity` (a SeaORM entity
+through `ExtendedEntity`, keeping its `register_schema`). A find LEFT JOINs
+each side it reads as a subquery whose columns are renamed
+`<side>.<column>`, so they never clash with the owner's bare columns:
+
+```sql
+SELECT "id", ..., "reports"."reports.category" AS "reports.category"
+FROM "billing"."invoices"
+LEFT JOIN (SELECT "id" AS "reports.id", "category" AS "reports.category", ...
+           FROM "reports"."billing__invoice__ext") AS "reports"
+       ON "reports"."reports.id" = "billing"."invoices"."id"
+WHERE "reports"."reports.category" = $1 ORDER BY "reports"."reports.score" ASC, ...
+```
+
+A record without a side row reads that side's fields as `null`. At the top
+level of a find, count, eager root or join count, a side field in the
+condition reads through the join (`FilterCtx::joined`), and a count joins
+only the sides its condition names (`DynEntity::count_sides`). Anywhere
+else (a quantifier's or `Required`'s subquery, an include's `ON`) it reads
+a correlated subquery, `(SELECT s.col FROM side s WHERE s.key =
+<parent>.<owner key>)`, which needs no join and keeps the LEFT JOIN's
+`null`. Order and keyset cursors take side fields like any; `Reader::order`
+names a side column `<side>.<column>`. `list_eager` joins the root's sides
+in the root subquery (for its condition, order and attributes) and an
+include target's sides under `<path>.<side>`, decoded with the target's
+row. A side with soft-delete columns is filtered by the owner's
+`deletedAt` only.
+
+**Per-request inclusion.** A side is included when the permission's
+`Permission::side(model, side)` allows it (default: every side; §11.1):
+reads ask `Reader::permission` (or `Reader::side_gate`, which a `Writer`
+sets from `ScopeCx::permission` so its reads include what the request
+does), writes ask `ScopeCx::permission`, and no permission includes every
+side. `ListQuery::sides` narrows a read further (an unknown name is an
+error). An excluded side is not read or written and its fields are
+**absent** from rows (not `null`). Naming one of its fields in a client
+filter (and nested quantifiers, `Required` and include / join-count
+filters), a sort, a keyset cursor or a write input (or a write's filter) is
+refused with `SIDE_NOT_INCLUDED` (`extensions: {code, model, side,
+field}`), never silently dropped. `scope_where` and `extra` are not the
+client's and are not checked.
+
+**Writes**, inside the entry's transaction, as one record:
+
+- *Create:* the owner is inserted, then one `INSERT` per side given a value,
+  with the owner's key; the returned row is read back with the included
+  sides. A side's `NOT NULL` field is not required on a create (a side row
+  exists only once a field of it is written; declare a default).
+- *Update:* only changed fields are written (D5). The owner's `UPDATE` runs
+  (with the version's compare-and-swap and `updatedAt`), then each side with
+  a changed field is upserted (`INSERT ... ON CONFLICT (key) DO UPDATE`,
+  MySQL `ON DUPLICATE KEY UPDATE`; sea-query's `OnConflict`). A model with
+  sides writes row by row. A row the database refused leaves its sides
+  unwritten.
+- *Version (§9.9):* the record's version is the owner's: it is raised even
+  when only a side field changed. A side's `version` column holds the
+  owner's version: written with the side's values, and raised on a side
+  row not otherwise written.
+- *Soft delete / restore:* the owner's `deletedAt` and `options.softDelete`
+  values (one `$uuid` per delete) are written to every existing side row
+  with `softDelete: true` (included or not: a delete is of the record), and
+  cleared the same way by a restore.
+- *Hard delete:* after the owner's row, every side row of the record is
+  deleted (the side DDL's foreign key also cascades).
+- *Hooks (§10.5):* one `BeforeWrite` / `AfterWrite` per record: `values` is
+  flat (`<side>.<field>` keys), `after` the flat row with every side.
+
+**DDL.** `SideTable::create_table()`: the key column typed as the owner's
+key, primary key and a foreign key to the owner `ON DELETE CASCADE`; the
+fields; the owner's soft-delete columns (same names and types) with
+`softDelete`; `version INTEGER NOT NULL DEFAULT 0`. `TableEntity::of(m)` and
+`create_table` cover the owner's own columns only.
+
+**Elsewhere.** Gates (§11.3) treat `<side>.<field>` as a field
+(`Permission::field(model, "reports.category")`). CSV headers `<side>.<field>`
+and `where.<side>.<field>[op]` route to the flat field
+(`csv::header::side_header`). The read cache tags a read and a write of a
+model with its sides' tags (`side:<schema>.<table>`), and keys reads of a
+model with sides on the sides they read. RLS (§16.3): a side's `rls`
+policies are emitted for its table (compiled against the side's own
+fields); an owner policy naming `<side>.<field>` compiles to `EXISTS
+(SELECT 1 FROM <side table> AS _rlsN WHERE _rlsN.key = <owner>.<key> AND
+...)` (a policy cannot join; a record without a side row fails it).
+
+**Without sides nothing changes:** the statements, rows, cache keys and RLS
+SQL of a model without sides are what they were.
+
 ---
 
 ## 6. Values and column types
@@ -772,6 +892,7 @@ pub struct ListQuery {
     pub deleted: Deleted,               // Exclude (default) | Include | Only
     pub no_before_find: bool,
     pub no_count_hooks: bool,
+    pub sides: Option<Vec<String>>,     // side tables to read (§5.7)
 }
 ```
 
@@ -1264,6 +1385,8 @@ defaults to allow / unscoped:
   `relationship`, `query_class_methods`, `mutation_class_methods`,
   `query_instance_methods`, `mutation_instance_methods`,
   `mutation_create_input`, `mutation_update_input`.
+- **Side tables:** `side(model, side)`, whether the request includes a
+  side table (§5.7); reads ask the reader's bag, writes the scope's.
 - **Resolution time:** `scope(model, ScopeOperation, &Context) -> Scope` and
   `has_scope()`. `Scope` is `Unscoped` (default), `Deny`, or `Filter {
   where_, set }` (`set`: values forced onto a created row).
@@ -1735,7 +1858,7 @@ the filter vocabulary with `$principal.<key>` values as settings
 | `CsvError` | `csv`, `write_csv`, `write_import` | `{ code, message, row, column, file, cause_code }`; `code` is `""` for a plain error (`is_plain`) |
 
 `OrmError::code()` reads a `code` extension. Codes ormize sets: `STALE`
-(§9.9), `FORBIDDEN_FIELD` (§11.3).
+(§9.9), `FORBIDDEN_FIELD` (§11.3), `SIDE_NOT_INCLUDED` (§5.7).
 
 Messages follow gqlize / ormize wording where one exists, so the projection
 can pass them through.
@@ -1814,7 +1937,7 @@ excluded.
 | Sequelize `GEOMETRY` on any dialect with geometry support; filtered with Sequelize operators | PostGIS on Postgres only; GeoJSON in and out; only null checks and `withinDistance` filter it, and it cannot be sorted (§6.1) |
 | A role rule's `any` drops its branches' `set`s, so an `any` of `own` / `tenant` branches creates unscoped | The first forcing branch's values are forced and the row is re-checked against the OR (§11.2) |
 | `add` on a belongsTo / hasOne is not in the schema (and has no accessor to run) | Refused with an error (§9.6); a filter-form `remove` on one is refused too |
-| (not in gqlize) Flattened 1:1 extension side tables in other schemas (`<ext>.<field>`, per request) | Not implemented; designed in [`docs/design/extension-side-tables.md`](design/extension-side-tables.md) |
+| (not in gqlize) Flattened 1:1 extension side tables in other schemas (`<ext>.<field>`, per request) | Implemented (§5.7, [`docs/design/extension-side-tables.md`](design/extension-side-tables.md)); per-request inclusion is `Permission::side` plus `ListQuery::sides`, not new `Writer` / `ScopeCx` fields |
 | (not in gqlize) `time` / `jiff` instead of `chrono` | Dates are `time` values (§6.2); chrono is the default feature `chrono`, for chrono entities and values. `jiff` is not supported: SeaORM 2.0 has no `with-jiff`. |
 
 ### 19.1 Notes on the code as it stands
@@ -1833,6 +1956,7 @@ purpose is in the table above.
 | `tests/plugin.rs` | A claimed model's `mutate` goes to the plugin (nothing written, context passed, `MutationArgs` survive a JSON round trip); an unclaimed model is written; a `direct` scope writes the claimed model; CSV uploads to a claimed model go to `MutationPlugin::csv` (with their `apply`), or are refused by the default and write nothing. |
 | `tests/writes.rs` | `RoleBased` `any` on create (the forced value and the OR, a forged value refused, a create never unscoped); the create re-check catching a hook that moves a forced value (for `own` and `any`); transforms from `MutationArgs::apply` only, on create and update; `write_import` returning `after`'s rows; `add` refused on belongsTo / hasOne, `remove` taking `true` / `false` only, `set` linking; writes the database refuses (SQLite `RAISE(IGNORE)` triggers standing in for row-level security) left out of update, soft and hard delete and restore results, a refused belongsTo link keeping the parent's key, a refused CSV update row `CSV_ROW_NO_MATCH`; nested hasMany / hasOne creates written with the parent's key (their validate and create hooks see it, a hook that moves it is moved back, under an update too), a belongsTo create writing its source on the new target, and an empty belongsTo create leaving a `NOT NULL` key refused with nothing stored. |
 | `tests/geometry.rs` | PostGIS columns (§6.1): bad declarations refused, the DDL type, other backends refused (registry, DDL, reads and writes on SQLite), a SeaORM entity's `Custom` column type. With `ORMIZE_PG_A` (a Postgres with PostGIS available; the test creates the extension) one scenario: creates (object, text and null GeoJSON; nested), the exact GeoJSON returned, the SRID stored, `withinDistance`, null checks, equality and ordering refused, an eager find's JOINed geometry, update, a non-GeoJSON value refused; and a SeaORM entity's geometry column. With `ORMIZE_PG_B` as well (feature `diesel`), Diesel runs the scenario too and must agree. |
+| `tests/side_tables.rs` | Side tables (§5.7): an owner and two sides in three Postgres schemas (unqualified tables on SQLite). Creates (nested), flat reads with `null` for a missing side row, filters, quantifiers (`some` / `none` / `every` / `is`), `Required`, sorts, keyset pages, counts and join counts, eager finds (root and include sides); updates and upserts, the owner's version raised by a side-only change and the side's version column, stale refused, soft delete and restore stamping a side, hard delete removing a side row, write hooks once per record with flat rows; exclusion (`Permission::side`, `ListQuery::sides`: absent fields, `SIDE_NOT_INCLUDED` for filters, sorts, cursors, quantifiers, includes, write inputs and filters); CSV headers and a CSV update; the read cache; cache tags; RLS SQL; DDL; declaration checks; a SeaORM entity and a Diesel `table!` with a side. SQLite always; Postgres with `ORMIZE_PG_A` (SeaORM) and `ORMIZE_PG_B` (Diesel). |
 | `tests/replicas.rs` | `ReadReplicas` over two SQLite files that do not replicate: writes land on the primary, a read outside a transaction is answered by the replica, reads and writes inside a transaction run on the primary, and with no replicas everything reads the primary. |
 | `tests/common/` | A SQLite file through whichever adapter is compiled in (SeaORM, else Diesel) and the registry's tables, so `plugin`, `writes` and `replicas` run under every feature set. |
 | Unit tests in `src/` | `adapter::replicas` (`is_read`), `cache` (concurrent reads share one fetch; invalidation), `csv` (`write_csv` quoting), `csv::read` (csv-parse behaviour),

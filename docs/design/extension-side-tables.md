@@ -1,10 +1,37 @@
 # Design: flattened 1:1 extension side tables
 
-Status: **proposed, not implemented.** This is the write-up the brief
-allows when item 7 is too large to land with items 1–6. It builds on what
-those six add (per-model schemas, transactional write hooks, versions,
+Status: **implemented** (`ormize::side`; specification §5.7). It builds on
+what items 1–6 add (per-model schemas, transactional write hooks, versions,
 multi-column soft delete, keyset paging, refusing denied fields) and on
 `ormize::extend` (the merged `model-extensions` work).
+
+**Deviation: per-request inclusion.** §4 and §9 below wanted new fields on
+`Writer` / `ScopeCx` (after giving them constructors). gqlize-rs builds
+`Writer`, `ScopeCx`, `Required`, `JoinCount` and `MutationArgs` with
+exhaustive struct literals, so none of them grew. Instead a side is
+included when the request's permission allows it:
+`Permission::side(model, side)` (default `true`). Reads ask
+`Reader::permission` (a writer's own reads ask `Reader::side_gate`, which it
+sets from the scope's permission), writes ask `ScopeCx::permission`, and no
+permission includes every side. `ListQuery::sides` (additive: gqlize-rs
+builds `ListQuery` with `..Default::default()` / `..q.clone()`) narrows a
+read further. §9's constructors are not needed for this and were not done.
+
+Other choices made while implementing:
+
+- A read joins each side as a subquery whose columns are renamed
+  `<side>.<column>` (so the owner's bare column references stay
+  unambiguous); `Model::column_ref` names a side column
+  `"<side>"."<side>.<column>"`. Outside a joined top-level statement
+  (quantifier and `Required` subqueries, include `ON`s) a side field reads a
+  correlated scalar subquery instead.
+- A side's `version` column holds the owner's version (so a side
+  `version` needs a versioned owner).
+- Hard delete deletes the owner's row first, then the side rows (the FK
+  also cascades): deleting the sides first would lose them when the
+  database refuses the owner's delete.
+- An owner RLS policy on a side field uses `EXISTS`: a record without a
+  side row fails it.
 
 ## 1. What is wanted
 
