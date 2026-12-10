@@ -1,0 +1,3 @@
+# `CsvError` is 128 bytes: its wire fields (which gqlize-rs builds and reads
+# by name) plus one boxed `CsvDetail`. One word over the default 128.
+large-error-threshold = 136

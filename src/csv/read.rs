@@ -7,10 +7,21 @@
 
 use serde_json::Value;
 
-use super::{CsvError, CsvLimits, CSV_NULL};
+use super::{CsvError, CsvLimits, CsvNull, CSV_NULL};
 
-/// One row's cells by header name, in header order. An empty cell is left
-/// out; the `\N` cell is `None` (NULL).
+/// How [`read_csv_with`], [`read_csv_bytes`] and [`read_csv_reader`] read.
+/// The default is [`read_csv`]'s.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CsvReadOptions {
+    /// One character other than a quote or a newline (default `,`).
+    pub delimiter: Option<String>,
+    pub null: CsvNull,
+}
+
+/// One row's cells by header name, in header order. With [`CsvNull::Marker`]
+/// (the default) an empty cell is left out and the `\N` cell is `None`
+/// (NULL); with [`CsvNull::Empty`] every column is there and an empty cell is
+/// `None`.
 pub type CsvCells = Vec<(String, Option<String>)>;
 
 /// A cell of `cells`: `None` when absent, `Some(None)` when NULL.
@@ -120,13 +131,15 @@ fn check_header(fields: Vec<String>) -> Result<Vec<String>, CsvError> {
     Ok(header)
 }
 
-fn to_cells(header: &[String], fields: Vec<String>) -> CsvCells {
+fn to_cells(header: &[String], fields: Vec<String>, null: CsvNull) -> CsvCells {
     let mut cells = Vec::new();
     for (name, raw) in header.iter().zip(fields) {
-        if raw.is_empty() {
-            continue;
-        }
-        let v = if raw == CSV_NULL { None } else { Some(raw) };
+        let v = match null {
+            CsvNull::Marker if raw.is_empty() => continue,
+            CsvNull::Marker if raw == CSV_NULL => None,
+            CsvNull::Empty if raw.is_empty() => None,
+            _ => Some(raw),
+        };
         cells.push((name.clone(), v));
     }
     cells
@@ -148,16 +161,86 @@ fn parse_error(code: &str, message: String, lines: usize, late: bool) -> ParseFa
             format!("Malformed CSV (line {lines}): {message}"),
         );
         e.cause_code = Some(code.to_string());
-        e
+        e.on_line(lines)
     } else {
         CsvError::plain(message)
     };
     ParseFailure { error, late }
 }
 
+/// The caps a record is held to while it is read.
+#[derive(Clone, Copy)]
+struct Caps {
+    columns: Option<usize>,
+    cell_bytes: Option<usize>,
+}
+
+/// A field is done: past a cap it is an error, otherwise it joins the record.
+fn on_field(
+    field: &mut Vec<u8>,
+    record: &mut Vec<String>,
+    was_quoting: &mut bool,
+    records: &[Vec<String>],
+    lines: usize,
+    caps: Caps,
+) -> Option<ParseFailure> {
+    // the header is records[0]; a data row's number is its index
+    let data_row = (!records.is_empty()).then_some(records.len());
+    let failure = |e: CsvError| {
+        let e = e.on_line(lines);
+        let e = match data_row {
+            Some(r) => e.at(r),
+            None => e,
+        };
+        Some(ParseFailure {
+            error: e,
+            late: false,
+        })
+    };
+    if let Some(max) = caps.cell_bytes {
+        if field.len() > max {
+            let index = record.len();
+            let e = match records.first().and_then(|h| h.get(index)) {
+                Some(name) => CsvError::new(
+                    "CSV_CELL_TOO_LONG",
+                    format!(
+                        "Row {}: the \"{}\" cell is longer than the {max}-byte limit",
+                        data_row.unwrap_or_default(),
+                        name.trim()
+                    ),
+                )
+                .column(name.trim()),
+                None => CsvError::new(
+                    "CSV_CELL_TOO_LONG",
+                    format!(
+                        "Header column {} is longer than the {max}-byte limit",
+                        index + 1
+                    ),
+                ),
+            };
+            return failure(e.with_limit(max));
+        }
+    }
+    record.push(String::from_utf8_lossy(field).into_owned());
+    field.clear();
+    *was_quoting = false;
+    if let Some(max) = caps.columns {
+        if record.len() > max {
+            let mut e = CsvError::new(
+                "CSV_TOO_MANY_COLUMNS",
+                format!("The CSV has more than the {max}-column limit"),
+            )
+            .with_limit(max);
+            e.detail_mut().fields = Some(super::to_u32(record.len()));
+            return failure(e);
+        }
+    }
+    None
+}
+
 /// csv-parse over the whole input: every record, and the error that stopped
 /// it, if any.
-fn parse(buf: &[u8], delimiter: &[u8]) -> (Vec<Vec<String>>, Option<ParseFailure>) {
+fn parse(buf: &[u8], delimiter: &[u8], caps: Caps) -> (Vec<Vec<String>>, Option<ParseFailure>) {
     const CR: u8 = b'\r';
     const LF: u8 = b'\n';
     const QUOTE: u8 = b'"';
@@ -191,11 +274,6 @@ fn parse(buf: &[u8], delimiter: &[u8]) -> (Vec<Vec<String>>, Option<ParseFailure
             _ => 0,
         }
     };
-    let on_field = |field: &mut Vec<u8>, record: &mut Vec<String>, was_quoting: &mut bool| {
-        record.push(String::from_utf8_lossy(field).into_owned());
-        field.clear();
-        *was_quoting = false;
-    };
     let mut on_record = |record: &mut Vec<String>,
                          records: &mut Vec<Vec<String>>,
                          lines: usize,
@@ -204,12 +282,17 @@ fn parse(buf: &[u8], delimiter: &[u8]) -> (Vec<Vec<String>>, Option<ParseFailure
         let n = record.len();
         let want = *expected.get_or_insert(n);
         if n != want {
-            return Some(parse_error(
+            let mut failure = parse_error(
                 "CSV_RECORD_INCONSISTENT_FIELDS_LENGTH",
                 format!("Invalid Record Length: expect {want}, got {n} on line {lines}"),
                 lines,
                 late,
-            ));
+            );
+            let d = failure.error.detail_mut();
+            d.fields = Some(super::to_u32(n));
+            d.header_fields = Some(super::to_u32(want));
+            d.record = Some(super::to_u32(records.len()));
+            return Some(failure);
         }
         records.push(std::mem::take(record));
         None
@@ -289,7 +372,16 @@ fn parse(buf: &[u8], delimiter: &[u8]) -> (Vec<Vec<String>>, Option<ParseFailure
                 if rdl > 0 {
                     let empty = !was_quoting && record.is_empty() && field.is_empty();
                     if !empty {
-                        on_field(&mut field, &mut record, &mut was_quoting);
+                        if let Some(e) = on_field(
+                            &mut field,
+                            &mut record,
+                            &mut was_quoting,
+                            &records,
+                            lines,
+                            caps,
+                        ) {
+                            return (records, Some(e));
+                        }
                         if let Some(e) =
                             on_record(&mut record, &mut records, lines, tail(pos, false))
                         {
@@ -300,7 +392,16 @@ fn parse(buf: &[u8], delimiter: &[u8]) -> (Vec<Vec<String>>, Option<ParseFailure
                     continue;
                 }
                 if !delimiter.is_empty() && buf[pos..].starts_with(delimiter) {
-                    on_field(&mut field, &mut record, &mut was_quoting);
+                    if let Some(e) = on_field(
+                        &mut field,
+                        &mut record,
+                        &mut was_quoting,
+                        &records,
+                        lines,
+                        caps,
+                    ) {
+                        return (records, Some(e));
+                    }
                     pos += delimiter.len();
                     continue;
                 }
@@ -321,12 +422,29 @@ fn parse(buf: &[u8], delimiter: &[u8]) -> (Vec<Vec<String>>, Option<ParseFailure
         );
     }
     if was_quoting || !record.is_empty() || !field.is_empty() {
-        on_field(&mut field, &mut record, &mut was_quoting);
+        if let Some(e) = on_field(
+            &mut field,
+            &mut record,
+            &mut was_quoting,
+            &records,
+            lines,
+            caps,
+        ) {
+            return (records, Some(e));
+        }
         if let Some(e) = on_record(&mut record, &mut records, lines, true) {
             return (records, Some(e));
         }
     }
     (records, None)
+}
+
+fn too_large(limits: &CsvLimits) -> CsvError {
+    CsvError::new(
+        "CSV_TOO_LARGE",
+        format!("The CSV is larger than the {}-byte limit", limits.max_bytes),
+    )
+    .with_limit(limits.max_bytes)
 }
 
 /// ormize `readCsv`: the header and every record, the byte and row limits
@@ -336,19 +454,76 @@ pub fn read_csv(
     limits: &CsvLimits,
     delimiter: Option<&str>,
 ) -> Result<CsvTable, CsvError> {
-    let delimiter = delimiter.unwrap_or(",");
-    check_delimiter(delimiter)?;
+    read_csv_with(
+        upload,
+        limits,
+        &CsvReadOptions {
+            delimiter: delimiter.map(str::to_string),
+            ..Default::default()
+        },
+    )
+}
+
+/// [`read_csv`] with the NULL spelling chosen.
+pub fn read_csv_with(
+    upload: &Value,
+    limits: &CsvLimits,
+    options: &CsvReadOptions,
+) -> Result<CsvTable, CsvError> {
+    check_delimiter(options.delimiter.as_deref().unwrap_or(","))?;
     let mut text = Vec::new();
     for chunk in chunks(upload)? {
         text.extend_from_slice(&chunk);
         if text.len() > limits.max_bytes {
-            return Err(CsvError::new(
-                "CSV_TOO_LARGE",
-                format!("The CSV is larger than the {}-byte limit", limits.max_bytes),
-            ));
+            return Err(too_large(limits));
         }
     }
-    let (rows, failure) = parse(&text, delimiter.as_bytes());
+    table(&text, limits, options)
+}
+
+/// [`read_csv_with`] over bytes a caller already holds.
+pub fn read_csv_bytes(
+    bytes: &[u8],
+    limits: &CsvLimits,
+    options: &CsvReadOptions,
+) -> Result<CsvTable, CsvError> {
+    check_delimiter(options.delimiter.as_deref().unwrap_or(","))?;
+    if bytes.len() > limits.max_bytes {
+        return Err(too_large(limits));
+    }
+    table(bytes, limits, options)
+}
+
+/// [`read_csv_with`] over a reader, which is read no further than one byte
+/// past `max_bytes`. A read failure is `CSV_UNSUPPORTED`.
+pub fn read_csv_reader(
+    reader: impl std::io::Read,
+    limits: &CsvLimits,
+    options: &CsvReadOptions,
+) -> Result<CsvTable, CsvError> {
+    use std::io::Read;
+    check_delimiter(options.delimiter.as_deref().unwrap_or(","))?;
+    let mut text = Vec::new();
+    let cap = u64::try_from(limits.max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    reader
+        .take(cap)
+        .read_to_end(&mut text)
+        .map_err(|_| unreadable())?;
+    if text.len() > limits.max_bytes {
+        return Err(too_large(limits));
+    }
+    table(&text, limits, options)
+}
+
+fn table(text: &[u8], limits: &CsvLimits, options: &CsvReadOptions) -> Result<CsvTable, CsvError> {
+    let delimiter = options.delimiter.as_deref().unwrap_or(",");
+    let caps = Caps {
+        columns: limits.max_columns,
+        cell_bytes: limits.max_cell_bytes,
+    };
+    let (rows, failure) = parse(text, delimiter.as_bytes(), caps);
     let failure = match failure {
         Some(f) if !f.late => return Err(f.error),
         other => other,
@@ -363,11 +538,13 @@ pub fn read_csv(
                 return Err(CsvError::new(
                     "CSV_TOO_MANY_ROWS",
                     format!("The CSV has more than the {}-row limit", limits.max_rows),
-                ));
+                )
+                .with_limit(limits.max_rows)
+                .in_record(records.len() + 1));
             }
             records.push(CsvRecord {
                 row: records.len() + 1,
-                cells: to_cells(&header, fields),
+                cells: to_cells(&header, fields, options.null),
             });
         }
         table = Some(CsvTable { header, records });
@@ -381,6 +558,7 @@ pub fn read_csv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::csv::CsvDetail;
     use serde_json::json;
 
     fn read(text: &str) -> Result<CsvTable, CsvError> {
@@ -416,5 +594,243 @@ mod tests {
         );
         assert_eq!(read("").unwrap_err().code, "CSV_HEADER");
         assert_eq!(read("a,a\n").unwrap_err().column.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn reads_bytes_and_readers() {
+        let text = "a,b\r\n1,\\N\r\n";
+        let limits = CsvLimits::default();
+        let options = CsvReadOptions::default();
+        let want = read(text).unwrap();
+        let by_bytes = read_csv_bytes(text.as_bytes(), &limits, &options).unwrap();
+        let by_reader = read_csv_reader(text.as_bytes(), &limits, &options).unwrap();
+        for t in [&by_bytes, &by_reader] {
+            assert_eq!(t.header, want.header);
+            assert_eq!(t.records[0].cells, want.records[0].cells);
+        }
+        // not UTF-8: read as bytes, as `$base64` is
+        let latin = b"a\n\xe9\n";
+        let t = read_csv_bytes(latin, &limits, &options).unwrap();
+        assert_eq!(
+            t.records[0].cells,
+            vec![("a".into(), Some("\u{fffd}".into()))]
+        );
+
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("gone"))
+            }
+        }
+        assert_eq!(
+            read_csv_reader(Broken, &limits, &options).unwrap_err().code,
+            "CSV_UNSUPPORTED"
+        );
+        // a reader is not read past the limit
+        let small = CsvLimits {
+            max_bytes: 4,
+            ..Default::default()
+        };
+        let mut endless = std::io::repeat(b'a');
+        let e = read_csv_reader(&mut endless, &small, &options).unwrap_err();
+        assert_eq!((e.code, e.detail().limit), ("CSV_TOO_LARGE", Some(4)));
+        let e = read_csv_bytes(b"a,b\n1,2\n", &small, &options).unwrap_err();
+        assert_eq!((e.code, e.detail().limit), ("CSV_TOO_LARGE", Some(4)));
+    }
+
+    #[test]
+    fn null_options() {
+        let marker = CsvReadOptions::default();
+        let empty = CsvReadOptions {
+            null: CsvNull::Empty,
+            ..Default::default()
+        };
+        // (null, text, first record's cells)
+        let cases: Vec<(&CsvReadOptions, &str, CsvCells)> = vec![
+            (
+                &marker,
+                "a,b,c\n,\\N,x\n",
+                vec![("b".into(), None), ("c".into(), Some("x".into()))],
+            ),
+            (
+                &empty,
+                "a,b,c\n,\\N,x\n",
+                vec![
+                    ("a".into(), None),
+                    ("b".into(), Some("\\N".into())),
+                    ("c".into(), Some("x".into())),
+                ],
+            ),
+            // a quoted empty cell is empty too
+            (
+                &empty,
+                "a,b\n\"\",y\n",
+                vec![("a".into(), None), ("b".into(), Some("y".into()))],
+            ),
+        ];
+        for (i, (options, text, cells)) in cases.into_iter().enumerate() {
+            let t = read_csv_bytes(text.as_bytes(), &CsvLimits::default(), options).unwrap();
+            assert_eq!(t.records[0].cells, cells, "case {i}");
+        }
+        let t = read_csv_with(
+            &json!("a;b\n;1\n"),
+            &CsvLimits::default(),
+            &CsvReadOptions {
+                delimiter: Some(";".into()),
+                null: CsvNull::Empty,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            t.records[0].cells,
+            vec![("a".into(), None), ("b".into(), Some("1".into()))]
+        );
+    }
+
+    /// Every limit and parse error: its code, and the counts a caller can
+    /// word its own message from.
+    #[test]
+    fn errors_carry_counts() {
+        let caps = CsvLimits {
+            max_rows: 2,
+            max_bytes: 64,
+            max_columns: Some(3),
+            max_cell_bytes: Some(5),
+            ..Default::default()
+        };
+        struct Case {
+            text: &'static str,
+            code: &'static str,
+            row: Option<u32>,
+            column: Option<&'static str>,
+            detail: CsvDetail,
+            message: &'static str,
+        }
+        let d = CsvDetail::default();
+        let cases = [
+            Case {
+                text: "a,b\n1\n",
+                code: "CSV_PARSE",
+                row: None,
+                column: None,
+                detail: CsvDetail {
+                    record: Some(1),
+                    line: Some(2),
+                    fields: Some(1),
+                    header_fields: Some(2),
+                    ..d
+                },
+                message: "Malformed CSV (line 2): Invalid Record Length: expect 2, got 1 on line 2",
+            },
+            Case {
+                // a quoted line break: the line is not the row
+                text: "a,b\n\"x\ny\",1\n2,3,4\n",
+                code: "CSV_PARSE",
+                row: None,
+                column: None,
+                detail: CsvDetail {
+                    record: Some(2),
+                    line: Some(4),
+                    fields: Some(3),
+                    header_fields: Some(2),
+                    ..d
+                },
+                message: "Malformed CSV (line 4): Invalid Record Length: expect 2, got 3 on line 4",
+            },
+            Case {
+                text: "a\n\"x",
+                code: "CSV_PARSE",
+                row: None,
+                column: None,
+                detail: CsvDetail { line: Some(2), ..d },
+                message: "Malformed CSV (line 2): Quote Not Closed: the parsing is finished with an opening quote at line 2",
+            },
+            Case {
+                text: "a\n1\n2\n3\n",
+                code: "CSV_TOO_MANY_ROWS",
+                row: None,
+                column: None,
+                detail: CsvDetail {
+                    record: Some(3),
+                    limit: Some(2),
+                    ..d
+                },
+                message: "The CSV has more than the 2-row limit",
+            },
+            Case {
+                text: "a,b,c,d\n",
+                code: "CSV_TOO_MANY_COLUMNS",
+                row: None,
+                column: None,
+                detail: CsvDetail {
+                    line: Some(1),
+                    fields: Some(4),
+                    limit: Some(3),
+                    ..d
+                },
+                message: "The CSV has more than the 3-column limit",
+            },
+            Case {
+                text: "a,b,c\n1,2,3,4\n",
+                code: "CSV_TOO_MANY_COLUMNS",
+                row: Some(1),
+                column: None,
+                detail: CsvDetail {
+                    line: Some(2),
+                    fields: Some(4),
+                    limit: Some(3),
+                    ..d
+                },
+                message: "The CSV has more than the 3-column limit",
+            },
+            Case {
+                text: "a,b\n1,\"12345\"\n2,\"12\"\"456\"\n",
+                code: "CSV_CELL_TOO_LONG",
+                row: Some(2),
+                column: Some("b"),
+                detail: CsvDetail {
+                    line: Some(3),
+                    limit: Some(5),
+                    ..d
+                },
+                message: "Row 2: the \"b\" cell is longer than the 5-byte limit",
+            },
+            Case {
+                text: "a,longname\n",
+                code: "CSV_CELL_TOO_LONG",
+                row: None,
+                column: None,
+                detail: CsvDetail {
+                    line: Some(1),
+                    limit: Some(5),
+                    ..d
+                },
+                message: "Header column 2 is longer than the 5-byte limit",
+            },
+            Case {
+                text: "a,b\n123456,1\n",
+                code: "CSV_CELL_TOO_LONG",
+                row: Some(1),
+                column: Some("a"),
+                detail: CsvDetail {
+                    line: Some(2),
+                    limit: Some(5),
+                    ..d
+                },
+                message: "Row 1: the \"a\" cell is longer than the 5-byte limit",
+            },
+        ];
+        for (i, c) in cases.iter().enumerate() {
+            let e =
+                read_csv_bytes(c.text.as_bytes(), &caps, &CsvReadOptions::default()).unwrap_err();
+            assert_eq!(e.code, c.code, "case {i}");
+            assert_eq!(e.message, c.message, "case {i}");
+            assert_eq!(e.row, c.row, "case {i}");
+            assert_eq!(e.column.as_deref(), c.column, "case {i}");
+            assert_eq!(e.detail(), c.detail, "case {i}");
+            assert_eq!(e.data_row(), c.row.or(c.detail.record), "case {i}");
+        }
+        // without caps (the default), none of these fire
+        assert!(read("a,b,c,d\n1234567,2,3,4\n").is_ok());
     }
 }

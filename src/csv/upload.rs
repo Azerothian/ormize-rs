@@ -384,7 +384,8 @@ pub fn plan_import(
                 "The import has {} files; the limit is {max_files}",
                 files.len()
             ),
-        ));
+        )
+        .with_limit(max_files));
     }
     let mut names = HashSet::new();
     for f in files.iter() {
