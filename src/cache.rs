@@ -484,6 +484,19 @@ pub fn read_tags(
         .into_iter()
         .flatten()
         .all(|w| where_tags(registry, model, w, &mut out));
+    // a required relationship's scope, on the model its path reaches
+    for (path, w) in &q.required_scope {
+        let mut target = registry.model(model);
+        for rel in path.split('.') {
+            target = target
+                .and_then(|m| m.associations.get(rel))
+                .and_then(|a| registry.model(&a.target));
+        }
+        match target {
+            Some(t) => ok &= where_tags(registry, &t.name, w, &mut out),
+            None => ok = false,
+        }
+    }
     if let Some(m) = registry.model(model) {
         for r in &q.required {
             match m.associations.get(&r.relationship) {
