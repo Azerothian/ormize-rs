@@ -47,6 +47,7 @@ pub use definition::Definition;
 pub use entity::{model as describe, Models};
 pub use extend::{ColumnExt, ExtendedEntity, ModelExtension, ModelExtensions};
 pub use model::{DefinitionError, Registry};
+pub use permission::FORBIDDEN_FIELD;
 
 /// [`OrmError::code`] of a write refused because its row moved on since it
 /// was read, or is not at the version the caller named (optimistic locking,

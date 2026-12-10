@@ -65,7 +65,12 @@ pub struct JoinCount {
 /// One list read.
 #[derive(Debug, Clone, Default)]
 pub struct ListQuery {
+    /// The client's filter.
     pub where_: Option<Value>,
+    /// A filter the read always applies that is not the client's (a row
+    /// scope, a global filter): ANDed with `where_`, never refused by
+    /// [`Reader::permission`] and not seen by `beforeFind` / `beforeCount`.
+    pub scope_where: Option<Value>,
     /// `(field, descending)`, in order. The primary key tiebreaker is added.
     pub order: Vec<(String, bool)>,
     pub limit: Option<u64>,
@@ -112,6 +117,12 @@ pub struct Reader<'a> {
     /// Counts the queries this reader sends (a request's, to tell work that
     /// reached the database from work that did not).
     pub queries: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// The caller's permission: when set, a read whose client filter
+    /// ([`ListQuery::where_`], [`Required::where_`]) or order names a field or
+    /// relationship it denies is refused
+    /// ([`crate::permission::FORBIDDEN_FIELD`]) before it runs. Filters that
+    /// are not the client's go in `scope_where` (or `extra`).
+    pub permission: Option<std::sync::Arc<dyn crate::permission::Permission>>,
 }
 
 impl<'a> Reader<'a> {
@@ -123,7 +134,51 @@ impl<'a> Reader<'a> {
             read_wrap: false,
             rls_identity: None,
             queries: None,
+            permission: None,
         }
+    }
+
+    /// Refuse a read naming a field the reader's permission denies.
+    fn check_fields(&self, m: &Model, q: &ListQuery) -> Result<(), OrmError> {
+        let Some(p) = &self.permission else {
+            return Ok(());
+        };
+        let gates = crate::permission::Gates(Some(&**p));
+        if let Some(w) = &q.where_ {
+            crate::permission::check_where(self.registry, gates, &m.name, w)?;
+        }
+        crate::permission::check_order(self.registry, gates, &m.name, &q.order)?;
+        self.check_required(gates, m, &q.required)
+    }
+
+    fn check_required(
+        &self,
+        gates: crate::permission::Gates<'_>,
+        m: &Model,
+        required: &[Required],
+    ) -> Result<(), OrmError> {
+        for r in required {
+            let Some(a) = m.associations.get(&r.relationship) else {
+                continue;
+            };
+            if !gates.relationship(&m.name, &r.relationship, &a.target) {
+                return Err(crate::permission::forbidden_field(
+                    &m.name,
+                    &r.relationship,
+                    "filter",
+                ));
+            }
+            if let Some(w) = &r.where_ {
+                crate::permission::check_where(self.registry, gates, &a.target, w)?;
+            }
+            self.check_required(gates, self.model(&a.target)?, &r.nested)?;
+        }
+        Ok(())
+    }
+
+    /// The client's filter and the scope's, together.
+    fn full_where(where_: Option<&Value>, scope: Option<&Value>) -> Option<Value> {
+        crate::scope::merge_where(where_.cloned(), scope)
     }
 
     fn sent(&self) {
@@ -424,6 +479,7 @@ impl<'a> Reader<'a> {
             operation,
             m.name,
             q.where_,
+            q.scope_where,
             q.order,
             q.limit,
             q.offset,
@@ -444,6 +500,7 @@ impl<'a> Reader<'a> {
     /// answer for it).
     pub async fn list(&self, db: Db<'_>, model: &str, q: &ListQuery) -> Result<Vec<Row>, OrmError> {
         let m = self.model(model)?;
+        self.check_fields(m, q)?;
         let Some((cache, ttl, shape)) = self.cached(db, m, "findAll", q) else {
             return self.list_uncached(db, m, q).await;
         };
@@ -480,13 +537,9 @@ impl<'a> Reader<'a> {
 
     async fn list_raw(&self, db: Db<'_>, m: &Model, q: &ListQuery) -> Result<Vec<Row>, OrmError> {
         self.sent();
-        let condition = self.condition_deleted(
-            m,
-            q.where_.as_ref(),
-            &q.required,
-            q.extra.as_ref(),
-            q.deleted,
-        )?;
+        let where_ = Self::full_where(q.where_.as_ref(), q.scope_where.as_ref());
+        let condition =
+            self.condition_deleted(m, where_.as_ref(), &q.required, q.extra.as_ref(), q.deleted)?;
         let condition = self.with_keyset(m, q, condition)?;
         let find = Find {
             condition,
@@ -505,6 +558,7 @@ impl<'a> Reader<'a> {
     /// (or the read cache's answer for it).
     pub async fn count(&self, db: Db<'_>, model: &str, q: &ListQuery) -> Result<u64, OrmError> {
         let m = self.model(model)?;
+        self.check_fields(m, q)?;
         let Some((cache, ttl, shape)) = self.cached(db, m, "count", q) else {
             return self.count_uncached(db, m, q).await;
         };
@@ -532,6 +586,7 @@ impl<'a> Reader<'a> {
             m.run_hooks(&["beforeCount"], &mut v)?;
             where_ = v.get("where").cloned().filter(|w| !w.is_null());
         }
+        let where_ = Self::full_where(where_.as_ref(), q.scope_where.as_ref());
         let condition =
             self.condition_deleted(m, where_.as_ref(), &q.required, q.extra.as_ref(), q.deleted)?;
         let n = self.entity(m)?.count(db, condition).await?;
@@ -558,6 +613,7 @@ impl<'a> Reader<'a> {
             return self.count(db, model, q).await;
         }
         let m = self.model(model)?;
+        self.check_fields(m, q)?;
         let hooks = !q.no_count_hooks;
         let mut where_ = q.where_.clone();
         if hooks && m.methods.hooks.contains_key("beforeCount") {
@@ -565,6 +621,7 @@ impl<'a> Reader<'a> {
             m.run_hooks(&["beforeCount"], &mut v)?;
             where_ = v.get("where").cloned().filter(|w| !w.is_null());
         }
+        let where_ = Self::full_where(where_.as_ref(), q.scope_where.as_ref());
         let condition =
             self.condition_deleted(m, where_.as_ref(), &q.required, q.extra.as_ref(), q.deleted)?;
         let rows = self.join_rows(m, joins)?;
@@ -676,10 +733,12 @@ impl<'a> Reader<'a> {
         includes: &[EagerInclude],
     ) -> Result<Vec<EagerRow>, OrmError> {
         let rm = self.model(root)?;
+        self.check_fields(rm, q)?;
         let ralias = Alias::new(&rm.name);
+        let where_ = Self::full_where(q.where_.as_ref(), q.scope_where.as_ref());
         let condition = self.condition_deleted(
             rm,
-            q.where_.as_ref(),
+            where_.as_ref(),
             &q.required,
             q.extra.as_ref(),
             q.deleted,

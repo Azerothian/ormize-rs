@@ -705,19 +705,22 @@ pub struct Reader<'a> {
     pub read_wrap: bool,              // reads on a read-only RLS transaction may use the cache
     pub rls_identity: Option<String>, // who reads RLS models (part of cache keys)
     pub queries: Option<Arc<AtomicUsize>>, // counts queries sent
+    pub permission: Option<Arc<dyn Permission>>, // refuse denied fields (§11.3)
 }
 ```
 
 `Reader::new(registry, backend)` sets the rest to `None` / `false`. The
 reader applies no row scope or global filter of its own: a caller merges the
-scope into the `where` (`ScopeCx::where_for`, §12) before reading. The
+scope into the `where` (`ScopeCx::where_for`, §12) before reading, or, with
+`permission` set, passes it as `ListQuery::scope_where` (§11.3). The
 `Writer` does this for writes.
 
 ### 8.2 `ListQuery`
 
 ```rust
 pub struct ListQuery {
-    pub where_: Option<Value>,
+    pub where_: Option<Value>,          // the client's filter
+    pub scope_where: Option<Value>,     // ANDed in; not the client's (§11.3)
     pub order: Vec<(String, bool)>,     // (field, descending)
     pub limit: Option<u64>, pub offset: Option<u64>,
     pub after: Option<Map<String, Value>>, // keyset cursor (§8.3)
@@ -1226,6 +1229,13 @@ defaults to allow / unscoped:
 helpers; without a bag everything is allowed. `Gates::field` always allows
 `id`; `field_exposed` also honours `ignoreFields`.
 
+The `id` exemption is intended: it is utilize's `isFieldAllowed`, which
+keeps a model's Relay identity on every object type whatever the bag says,
+and the conformance goldens depend on it. It goes by name, not by role: it
+exempts a field called `id` (Sequelize's default primary key), and does
+not protect a primary key of another name, which the bag can deny like any
+field. A model with a non-key field called `id` cannot deny it.
+
 ### 11.2 `RoleBased`
 
 `RoleBased::new(role, rules, RoleBasedOptions)` compiles gqlize's
@@ -1257,6 +1267,45 @@ than `none` / `allow` denies. Leaves:
 | `{all: [...]}` | any deny denies; `where`s ANDed, `set`s merged |
 | `{not: leaf}` | the inner leaf (compiled as `read` on create) negated; deny stays deny |
 | `{via: "a.b", match: {...}}` | a `__via` marker (§12.5); `$principal.<key>` values read the principal (missing denies) |
+
+### 11.3 Refusing denied fields
+
+A field or relationship the bag denies (`field`, `relationship`) is
+refused, not dropped, when a client's filter or sort names it: an
+`OrmError` with `code()` `FORBIDDEN_FIELD` (`ormize::FORBIDDEN_FIELD`),
+message ``Not permitted: `<Model>.<field>` cannot be used in a <filter |
+sort>.``, extensions `{code, model, field, use}`. It is opt-in, and
+nothing changes without it:
+
+- **Reads.** `Reader::permission` set: `list`, `count`, `list_eager` and
+  `count_join_rows` check `ListQuery::where_`, `order` and each
+  `Required::where_` (and the required relationship itself) before
+  anything runs, so a keyset cursor (§8.3) can only be over permitted
+  sorts. `ListQuery::scope_where` carries a filter that is not the
+  client's (a row scope, which may well name a field the client cannot
+  see): ANDed in, never checked, not shown to `beforeFind` /
+  `beforeCount`. `extra` is not checked either. A `Required` has no such
+  slot (gqlize-rs builds it field by field, so it cannot grow one without
+  a coordinated change): with `permission` set, a scope merged into a
+  required relationship's `where_` is checked like the client's.
+- **Writes.** `Permission::refuse_denied_fields()` (default `false`) on the
+  request's bag (`ScopeCx::permission`): the client's `where` of an
+  update, delete, restore and select, and of every nested verb (against
+  its target), is checked after its keys are decoded and before the scope
+  is merged in.
+- **What counts as naming a field.** `permission::check_where` walks `and`
+  / `or` / `not`, follows relationship quantifiers into their target
+  (refusing a denied relationship), and checks an exposed method's `where:
+  "column"` as its column. `permission::check_order` checks the fields an
+  order expands to (an exposed method's `orderBy` as its columns); the key
+  tiebreaker ormize appends is not the client's. Custom `where` operators
+  (model code) and `__via` scope markers are not client fields. Both
+  follow `Gates::field`, so `id` is always allowed.
+
+A projection that builds its schema from the same gates never lets a
+client name a denied field; this is for callers whose filters arrive as
+data (an API over ormize without a schema, a permission decided per
+request).
 
 ---
 
@@ -1639,7 +1688,7 @@ the filter vocabulary with `$principal.<key>` values as settings
 | `CsvError` | `csv`, `write_csv`, `write_import` | `{ code, message, row, column, file, cause_code }`; `code` is `""` for a plain error (`is_plain`) |
 
 `OrmError::code()` reads a `code` extension. Codes ormize sets: `STALE`
-(§9.9).
+(§9.9), `FORBIDDEN_FIELD` (§11.3).
 
 Messages follow gqlize / ormize wording where one exists, so the projection
 can pass them through.

@@ -190,6 +190,30 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Refuse a client filter naming a field or relationship the request's
+    /// permission denies, when it asks for that
+    /// ([`crate::permission::Permission::refuse_denied_fields`]). Checked
+    /// before the scope is merged in: a scope may name what the client may
+    /// not.
+    fn check_client_where(&self, model: &str, w: Option<&Value>) -> Result<(), OrmError> {
+        let Some(p) = self
+            .scope
+            .and_then(|s| s.permission.as_deref())
+            .filter(|p| p.refuse_denied_fields())
+        else {
+            return Ok(());
+        };
+        match w {
+            Some(w) => crate::permission::check_where(
+                self.registry,
+                crate::permission::Gates(Some(p)),
+                model,
+                w,
+            ),
+            None => Ok(()),
+        }
+    }
+
     fn scope_active(&self) -> bool {
         self.scope.is_some_and(|s| s.active())
     }
@@ -1238,6 +1262,7 @@ impl<'a> Writer<'a> {
             Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
             _ => None,
         };
+        self.check_client_where(model, where_.as_ref())?;
         let Some(where_) = self.scoped_where(model, ScopeOperation::Update, where_)? else {
             return Ok(Vec::new());
         };
@@ -1371,6 +1396,7 @@ impl<'a> Writer<'a> {
             Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
             _ => None,
         };
+        self.check_client_where(model, where_.as_ref())?;
         let Some(where_) = self.scoped_where(model, ScopeOperation::Delete, where_)? else {
             return Ok(Vec::new());
         };
@@ -1457,6 +1483,7 @@ impl<'a> Writer<'a> {
             Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
             _ => None,
         };
+        self.check_client_where(model, where_.as_ref())?;
         let Some(where_) = self.scoped_where(model, ScopeOperation::Update, where_)? else {
             return Ok(Vec::new());
         };
@@ -1521,6 +1548,7 @@ impl<'a> Writer<'a> {
             Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
             _ => None,
         };
+        self.check_client_where(model, where_.as_ref())?;
         let Some(where_) = self.scoped_where(model, ScopeOperation::Update, where_)? else {
             return Ok(Vec::new());
         };
@@ -1856,6 +1884,7 @@ impl<'a> Writer<'a> {
             Some(w) => self.decode_where(target, w)?,
             None => None,
         };
+        self.check_client_where(target, user.as_ref())?;
         Ok(merge_where(user, sw.as_ref()))
     }
 

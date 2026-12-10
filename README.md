@@ -38,7 +38,8 @@ GraphQL-free model layer, over a pluggable database adapter:
   includes, and gqlize's relationship verbs on create / update / delete, all
   on either adapter. SQLite, Postgres and MySQL.
 - **Permissions and scopes.** Role-based permissions and row scopes, checked
-  in Rust; **Postgres row-level security** policies, their DDL
+  in Rust; opt-in refusal (`FORBIDDEN_FIELD`) of filters and sorts naming a
+  denied field; **Postgres row-level security** policies, their DDL
   (`rls::generate_rls_sql`) and per-transaction settings.
 - **CSV.** csv-parse-compatible reading, header paths, uploads in one
   transaction, multi-file imports with `@ref` tokens.
