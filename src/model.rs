@@ -159,6 +159,8 @@ pub struct Model {
     pub primary_key: String,
     /// Every primary key field (a join model's key is composite).
     pub primary_keys: Vec<String>,
+    /// The optimistic-locking version field (`options.version`).
+    pub version: Option<String>,
     /// The model's operations: its SeaORM entity, or a
     /// [`crate::table::TableEntity`] over its fields (every registry
     /// attaches one to models without an entity).
@@ -724,6 +726,33 @@ fn base_model(def: Definition) -> Model {
             fields.insert("deletedAt".into(), deleted);
         }
     }
+    let version = def
+        .options
+        .version
+        .as_ref()
+        .and_then(|v| v.field())
+        .map(str::to_string);
+    if let Some(v) = &version {
+        // Sequelize's version attribute: an integer starting at 0
+        let f = fields.entry(v.clone()).or_insert_with(|| FieldMeta {
+            name: v.clone(),
+            column: v.clone(),
+            data_type: DataType::new("INTEGER"),
+            primary_key: false,
+            allow_null: false,
+            auto_populated: true,
+            default_value: Some(serde_json::json!(0)),
+            foreign_key: false,
+            foreign_target: None,
+            description: None,
+            writable: None,
+            auto_increment: false,
+            ddl_not_null: true,
+            unique: false,
+            deprecated: None,
+        });
+        f.auto_populated = true;
+    }
     let table = def.options.table_name.clone().unwrap_or_else(|| {
         if def.options.freeze_table_name {
             def.name.clone()
@@ -736,6 +765,7 @@ fn base_model(def: Definition) -> Model {
         name: def.name.clone(),
         table,
         schema: def.options.schema.clone(),
+        version,
         primary_keys: vec![primary_key.clone()],
         primary_key,
         definition: def,

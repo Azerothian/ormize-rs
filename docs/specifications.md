@@ -267,7 +267,7 @@ conformance fixtures are read by gqlize and this crate alike.
 | --- | --- |
 | `name` | Model name (the projection's type name). |
 | `define` | Columns in order (`IndexMap<String, FieldDefinition>`); order is significant. |
-| `options` | `ModelOptions`: `timestamps` (default **true**), `paranoid`, `tableName`, `freezeTableName`, `schema` (§5.6), `rls` (§16), `filters` (global filters, §12.2). |
+| `options` | `ModelOptions`: `timestamps` (default **true**), `paranoid`, `tableName`, `freezeTableName`, `schema` (§5.6), `version` (§9.9), `rls` (§16), `filters` (global filters, §12.2). |
 | `relationships` | `Relationship { type, model, name, options }`; `type` is `belongsTo`, `hasOne`, `hasMany` or `belongsToMany`; options `foreignKey`, `sourceKey`, `targetKey`, `through`, `otherKey`. |
 | `comment`, `comments` | Descriptions (`comments.fields` wins over a field's own). |
 | `ignoreFields` | Fields left out of every generated type. |
@@ -1026,6 +1026,35 @@ refused therefore matched nothing (`CSV_ROW_NO_MATCH`), and the upload
 rolls back. Creates are unaffected: a refused `INSERT` (an RLS `WITH CHECK`)
 is a database error.
 
+### 9.9 Optimistic locking (`options.version`)
+
+`options.version` (Sequelize's `version`) is `true` (a `version` field) or
+a field's name; `Model::version` holds the field (`ModelBuilder::version`
+for a SeaORM entity). A field not declared is added: `INTEGER NOT NULL
+DEFAULT 0`, auto-populated. A new row is written at `0`; clients never
+write the field (it is dropped from create and update inputs).
+
+- **Every row write is a compare-and-swap.** An update (root, nested, or a
+  relationship verb moving a key), a soft delete and a restore are
+  `UPDATE ... SET <values>, version = <read + 1> WHERE <key> AND version =
+  <read>`; a hard delete is `DELETE ... WHERE <key> AND version = <read>`.
+  The rows are those the write read moments before, in the same
+  transaction. If nothing changed and the row, read again, is at another
+  version, a concurrent write got there first: the write fails as stale. If
+  it is at the same version (or gone), the database refused it (§9.8). A
+  versioned model writes row by row.
+- **The version a caller names.** An update entry's `version` (`{input,
+  where, version}`), `Writer::delete_at` / `restore_at`'s `version`, and in
+  `mutate` a delete or restore entry `{where, version}` (only on a
+  versioned model, only with exactly those keys) require every matched row
+  to be at that version, else the entry fails as stale before anything is
+  written. A `version` on a model without one is an error, not ignored.
+- **Stale** is an `OrmError` with `code()` `STALE` (`ormize::STALE`):
+  message `stale: the <Model> row <key> is at version <now>, not
+  <expected>`, extensions `{code, model, key, version, expected}`. Under
+  `mutate` the entry rolls back (hooks' writes included).
+- An update that changes no field writes nothing and keeps the version.
+
 ---
 
 ## 10. Hooks and model code
@@ -1573,6 +1602,9 @@ the filter vocabulary with `$principal.<key>` values as settings
 | `DefinitionError` | Building a registry | `DefinitionError(String)` |
 | `RlsError` | `rls` (gqlize's `ScopeConfigurationError`) | `RlsError(String)` |
 | `CsvError` | `csv`, `write_csv`, `write_import` | `{ code, message, row, column, file, cause_code }`; `code` is `""` for a plain error (`is_plain`) |
+
+`OrmError::code()` reads a `code` extension. Codes ormize sets: `STALE`
+(§9.9).
 
 Messages follow gqlize / ormize wording where one exists, so the projection
 can pass them through.

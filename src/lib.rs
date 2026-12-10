@@ -48,6 +48,12 @@ pub use entity::{model as describe, Models};
 pub use extend::{ColumnExt, ExtendedEntity, ModelExtension, ModelExtensions};
 pub use model::{DefinitionError, Registry};
 
+/// [`OrmError::code`] of a write refused because its row moved on since it
+/// was read, or is not at the version the caller named (optimistic locking,
+/// `options.version`). Its extensions carry `model`, `key` (the primary key
+/// value), `version` (the row's version now) and `expected`.
+pub const STALE: &str = "STALE";
+
 /// An error from the model layer: a message, as gqlize/ormize report them,
 /// and optional structured details (gqlize's GraphQL `extensions`).
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +78,11 @@ impl OrmError {
             message: m.into(),
             extensions: Some(ext),
         }
+    }
+
+    /// The error's `code` extension ([`STALE`], ...), when it has one.
+    pub fn code(&self) -> Option<&str> {
+        self.extensions.as_ref()?.get("code")?.as_str()
     }
 }
 

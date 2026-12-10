@@ -389,8 +389,13 @@ impl<'a> Writer<'a> {
                 let db = txn.connection();
                 let r = match op {
                     0 => self.update(db, model, entry, args.apply.as_ref()).await,
-                    1 => self.delete(db, model, Some(entry)).await,
-                    2 => self.restore(db, model, Some(entry)).await,
+                    1 | 2 => match versioned_entry(m, entry) {
+                        Err(e) => Err(e),
+                        Ok((where_, version)) if op == 1 => {
+                            self.delete_at(db, model, where_, version).await
+                        }
+                        Ok((where_, version)) => self.restore_at(db, model, where_, version).await,
+                    },
                     _ => self.select(db, model, entry).await,
                 };
                 match r {
@@ -660,6 +665,10 @@ impl<'a> Writer<'a> {
         let mut out = Map::new();
         for (name, f) in &m.fields {
             let Some(v) = input.get(name) else { continue };
+            // the version is ormize's to write (optimistic locking)
+            if m.version.as_deref() == Some(name) {
+                continue;
+            }
             let writable = f.writable == Some(true) || !(f.primary_key || f.foreign_key);
             if writable {
                 out.insert(name.clone(), v.clone());
@@ -754,8 +763,9 @@ impl<'a> Writer<'a> {
         values: Map<String, Value>,
         op: WriteOp,
     ) -> Result<u64, OrmError> {
-        if !hook::any(self.registry, m) {
-            return self.update_rows_raw(db, m, rows, values).await;
+        if !Self::row_by_row(self.registry, m) {
+            let condition = Self::pk_condition(m, rows);
+            return self.update_rows_raw(db, m, rows, values, condition).await;
         }
         let mut n = 0;
         for row in rows {
@@ -770,13 +780,20 @@ impl<'a> Writer<'a> {
         Ok(n)
     }
 
-    /// [`Self::update_rows`] as one statement, without hooks.
+    /// Whether `m`'s writes go row by row: write hooks, or a version.
+    fn row_by_row(registry: &Registry, m: &Model) -> bool {
+        hook::any(registry, m) || m.version.is_some()
+    }
+
+    /// [`Self::update_rows`] as one statement over `condition` (the rows'
+    /// keys), without hooks.
     async fn update_rows_raw(
         &self,
         db: Db<'_>,
         m: &Model,
         rows: &[&Row],
         mut values: Map<String, Value>,
+        condition: Condition,
     ) -> Result<u64, OrmError> {
         if rows.is_empty() {
             return Ok(0);
@@ -789,10 +806,41 @@ impl<'a> Writer<'a> {
             // nothing to write: nothing was refused either
             return Ok(rows.len() as u64);
         }
-        self.reader()
-            .entity(m)?
-            .update(db, cols, Self::pk_condition(m, rows))
-            .await
+        self.reader().entity(m)?.update(db, cols, condition).await
+    }
+
+    /// The row's key, and on a versioned model its version as read: the
+    /// condition a write of `row` makes (optimistic locking), and the
+    /// version it moves to.
+    fn locked(m: &Model, row: &Row) -> (Condition, Option<(String, Value)>) {
+        let mut condition = Self::pk_condition(m, &[row]);
+        let Some(field) = m.version.as_ref() else {
+            return (condition, None);
+        };
+        let column = m.field(field).map(|f| f.column.as_str()).unwrap_or(field);
+        let at = row.get(field).cloned().unwrap_or(Value::Null);
+        condition = condition.add(match &at {
+            Value::Null => Expr::col(Alias::new(column)).is_null(),
+            v => Expr::col(Alias::new(column)).eq(json_expr(v)),
+        });
+        let next = Value::from(version_of(&at).unwrap_or(0) + 1);
+        (condition, Some((field.clone(), next)))
+    }
+
+    /// After a write of `row` changed nothing on a versioned model: the
+    /// row moved on since it was read (stale), or the database refused it.
+    async fn stale_or_refused(&self, db: Db<'_>, m: &Model, row: &Row) -> Result<(), OrmError> {
+        let Some(field) = m.version.as_ref() else {
+            return Ok(());
+        };
+        if let Some(now) = self.fetch_row(db, m, row).await? {
+            let at = now.get(field).and_then(version_of);
+            let read = row.get(field).and_then(version_of);
+            if at != read {
+                return Err(stale(m, row, at, read));
+            }
+        }
+        Ok(())
     }
 
     /// One row's update, between the write hooks: the values written (the
@@ -827,7 +875,16 @@ impl<'a> Writer<'a> {
             }
             values.retain(|k, _| m.field(k).is_some());
         }
-        if self.update_rows_raw(db, m, &[row], values.clone()).await? == 0 {
+        let (condition, next) = Self::locked(m, row);
+        if let Some((field, next)) = next {
+            values.insert(field, next);
+        }
+        if self
+            .update_rows_raw(db, m, &[row], values.clone(), condition)
+            .await?
+            == 0
+        {
+            self.stale_or_refused(db, m, row).await?;
             return Ok(None);
         }
         if hooked {
@@ -860,12 +917,10 @@ impl<'a> Writer<'a> {
                 h.before_write(&mut w).await?;
             }
         }
-        let deleted = self
-            .reader()
-            .entity(m)?
-            .delete(db, Self::pk_condition(m, &[row]))
-            .await?;
+        let (condition, _) = Self::locked(m, row);
+        let deleted = self.reader().entity(m)?.delete(db, condition).await?;
         if deleted == 0 {
+            self.stale_or_refused(db, m, row).await?;
             return Ok(false);
         }
         if hooked {
@@ -1005,6 +1060,10 @@ impl<'a> Writer<'a> {
         }
         if let Some((fk, key)) = link {
             values.insert(fk.to_string(), key);
+        }
+        if let Some(v) = &m.version {
+            // Sequelize: a new row is at version 0
+            values.insert(v.clone(), Value::from(0));
         }
         // a belongsTo `create` makes its target first, so this row is
         // written with the target's key (its foreign key may be NOT NULL)
@@ -1159,6 +1218,7 @@ impl<'a> Writer<'a> {
             return Ok(Vec::new());
         };
         let limit = entry.get("limit").and_then(|l| l.as_u64());
+        let expected = expected_version(m, entry.get("version"))?;
         let mut rows = self
             .reader()
             .list(
@@ -1171,6 +1231,9 @@ impl<'a> Writer<'a> {
                 },
             )
             .await?;
+        for row in &rows {
+            check_version(m, row, expected)?;
+        }
         let base_values = self.process_inputs(m, &decoded)?;
         let hooked = !m.methods.hooks.is_empty();
         // rows the database refused to write (row-level security): left out
@@ -1266,6 +1329,19 @@ impl<'a> Writer<'a> {
         model: &str,
         where_: Option<&Value>,
     ) -> Result<Vec<Row>, OrmError> {
+        self.delete_at(db, model, where_, None).await
+    }
+
+    /// [`Self::delete`] of rows that must be at `version` (optimistic
+    /// locking, `options.version`): a matched row at another version
+    /// refuses the delete as [`crate::STALE`].
+    pub async fn delete_at(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        where_: Option<&Value>,
+        version: Option<i64>,
+    ) -> Result<Vec<Row>, OrmError> {
         let m = self.model(model)?;
         let where_ = match where_ {
             Some(w) if !matches!(w, Value::Null) => Some(self.keys.where_(model, w)?),
@@ -1285,6 +1361,9 @@ impl<'a> Writer<'a> {
                 },
             )
             .await?;
+        for row in &rows {
+            check_version(m, row, version)?;
+        }
         let mut refused: Vec<usize> = Vec::new();
         for (i, row) in rows.iter_mut().enumerate() {
             m.before(
@@ -1330,6 +1409,19 @@ impl<'a> Writer<'a> {
         model: &str,
         where_: Option<&Value>,
     ) -> Result<Vec<Row>, OrmError> {
+        self.restore_at(db, model, where_, None).await
+    }
+
+    /// [`Self::restore`] of rows that must be at `version` (optimistic
+    /// locking): a matched row at another version refuses it as
+    /// [`crate::STALE`].
+    pub async fn restore_at(
+        &self,
+        db: Db<'_>,
+        model: &str,
+        where_: Option<&Value>,
+        version: Option<i64>,
+    ) -> Result<Vec<Row>, OrmError> {
         let m = self.model(model)?;
         if !m.soft_deletes() {
             return Err(OrmError::msg(format!(
@@ -1355,6 +1447,9 @@ impl<'a> Writer<'a> {
                 },
             )
             .await?;
+        for row in &rows {
+            check_version(m, row, version)?;
+        }
         let mut refused: Vec<usize> = Vec::new();
         for (i, row) in rows.iter_mut().enumerate() {
             m.before(
@@ -2235,6 +2330,82 @@ impl<'a> Writer<'a> {
         }
         Ok(())
     }
+}
+
+/// A version as a row holds it (a number; text from some drivers).
+fn version_of(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The version a caller names (an entry's `version`), on a versioned model.
+fn expected_version(m: &Model, v: Option<&Value>) -> Result<Option<i64>, OrmError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) if m.version.is_none() => Err(OrmError::msg(format!(
+            "`{}` has no version: it takes no `version` (options.version)",
+            m.name
+        ))),
+        Some(v) => version_of(v)
+            .map(Some)
+            .ok_or_else(|| OrmError::msg(format!("`version` must be an integer, not {v}"))),
+    }
+}
+
+/// A delete / restore entry of a versioned model: its filter, or
+/// `{where, version}` (the filter, and the version the rows must be at).
+fn versioned_entry<'v>(
+    m: &Model,
+    entry: &'v Value,
+) -> Result<(Option<&'v Value>, Option<i64>), OrmError> {
+    if m.version.is_some() {
+        if let Some(o) = entry.as_object() {
+            if o.contains_key("version") && o.keys().all(|k| k == "where" || k == "version") {
+                return Ok((o.get("where"), expected_version(m, o.get("version"))?));
+            }
+        }
+    }
+    Ok((Some(entry), None))
+}
+
+/// A row not at the version the caller named: stale.
+fn check_version(m: &Model, row: &Row, expected: Option<i64>) -> Result<(), OrmError> {
+    let (Some(field), Some(expected)) = (&m.version, expected) else {
+        return Ok(());
+    };
+    let at = row.get(field).and_then(version_of);
+    if at != Some(expected) {
+        return Err(stale(m, row, at, Some(expected)));
+    }
+    Ok(())
+}
+
+/// [`crate::STALE`]: `row` of `m` is at version `at`, not `expected`.
+fn stale(m: &Model, row: &Row, at: Option<i64>, expected: Option<i64>) -> OrmError {
+    let key = row.get(&m.primary_key).cloned().unwrap_or(Value::Null);
+    let shown = |v: Option<i64>| v.map_or("none".to_string(), |v| v.to_string());
+    let mut ext = Map::new();
+    ext.insert("code".into(), Value::from(crate::STALE));
+    ext.insert("model".into(), Value::from(m.name.clone()));
+    ext.insert("key".into(), key.clone());
+    ext.insert("version".into(), at.map_or(Value::Null, Value::from));
+    ext.insert("expected".into(), expected.map_or(Value::Null, Value::from));
+    OrmError::with_extensions(
+        format!(
+            "stale: the {} row {} is at version {}, not {}",
+            m.name,
+            match &key {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            },
+            shown(at),
+            shown(expected)
+        ),
+        ext,
+    )
 }
 
 /// `rows` without those at the `refused` positions (writes the database
