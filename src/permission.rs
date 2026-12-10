@@ -159,12 +159,18 @@ impl<'a> Gates<'a> {
     /// This is gqlize's rule (utilize `gate.ts`), kept on purpose: `id` is a
     /// model's Relay identity, which every object type keeps whatever the
     /// bag says, and the conformance goldens depend on it. It goes by name:
-    /// it exempts a field called `id` (Sequelize's default key), not a
-    /// primary key of another name, which the bag can deny like any field.
-    /// [`check_where`] / [`check_order`] follow the same rule, so a field a
-    /// projection shows can always be filtered and sorted on.
+    /// it exempts a field called `id` (Sequelize's default key). A primary key
+    /// of another name is exempt from ormize's own refusals too
+    /// ([`Self::field_of`], used by [`check_where`] / [`check_order`]).
     pub fn field(&self, model: &str, field: &str) -> bool {
         field == "id" || self.0.is_none_or(|p| p.field(model, field))
+    }
+    /// [`Self::field`] for a resolved model: `id`, and also the model's
+    /// primary key fields whatever their name (a key is the row's identity,
+    /// as `id` is). ormize's own checks ([`check_where`], [`check_order`])
+    /// use this; [`Self::field`] stays gqlize's by-name rule for projections.
+    pub fn field_of(&self, model: &crate::model::Model, field: &str) -> bool {
+        model.primary_keys.iter().any(|k| k == field) || self.field(&model.name, field)
     }
     /// `isFieldExposed`: not ignored, and allowed.
     pub fn field_exposed(&self, ignore_fields: &[String], model: &str, field: &str) -> bool {
@@ -283,7 +289,7 @@ pub fn check_where(
             _ => {}
         }
         if m.field(key).is_some() {
-            if !gates.field(model, key) {
+            if !gates.field_of(m, key) {
                 return Err(forbidden_field(model, key, "filter"));
             }
             continue;
@@ -305,7 +311,7 @@ pub fn check_where(
             .get(key)
             .and_then(|d| d.where_.as_ref());
         if let Some(Value::String(column)) = declared {
-            if m.field(column).is_some() && !gates.field(model, column) {
+            if m.field(column).is_some() && !gates.field_of(m, column) {
                 return Err(forbidden_field(model, column, "filter"));
             }
         }
@@ -327,7 +333,7 @@ pub fn check_order(
         return Ok(());
     };
     for (field, _) in crate::read::expand_order(m, order) {
-        if m.field(&field).is_some() && !gates.field(model, &field) {
+        if m.field(&field).is_some() && !gates.field_of(m, &field) {
             return Err(forbidden_field(model, &field, "sort"));
         }
     }

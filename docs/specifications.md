@@ -763,6 +763,7 @@ scope into the `where` (`ScopeCx::where_for`, §12) before reading, or, with
 pub struct ListQuery {
     pub where_: Option<Value>,          // the client's filter
     pub scope_where: Option<Value>,     // ANDed in; not the client's (§11.3)
+    pub required_scope: IndexMap<String, Value>, // by `required` path; not the client's (§11.3)
     pub order: Vec<(String, bool)>,     // (field, descending)
     pub limit: Option<u64>, pub offset: Option<u64>,
     pub after: Option<Map<String, Value>>, // keyset cursor (§8.3)
@@ -1273,10 +1274,12 @@ helpers; without a bag everything is allowed. `Gates::field` always allows
 
 The `id` exemption is intended: it is utilize's `isFieldAllowed`, which
 keeps a model's Relay identity on every object type whatever the bag says,
-and the conformance goldens depend on it. It goes by name, not by role: it
-exempts a field called `id` (Sequelize's default primary key), and does
-not protect a primary key of another name, which the bag can deny like any
-field. A model with a non-key field called `id` cannot deny it.
+and the conformance goldens depend on it. `Gates::field` goes by name, as
+gqlize does: it exempts a field called `id` (Sequelize's default primary
+key), and a model with a non-key field called `id` cannot deny it.
+ormize's own refusals (§11.3) also exempt a primary key of any name
+(`Gates::field_of(&Model, field)`): filtering or sorting on a row's
+identity is never refused, whatever the key is called.
 
 ### 11.2 `RoleBased`
 
@@ -1326,10 +1329,12 @@ nothing changes without it:
   sorts. `ListQuery::scope_where` carries a filter that is not the
   client's (a row scope, which may well name a field the client cannot
   see): ANDed in, never checked, not shown to `beforeFind` /
-  `beforeCount`. `extra` is not checked either. A `Required` has no such
-  slot (gqlize-rs builds it field by field, so it cannot grow one without
-  a coordinated change): with `permission` set, a scope merged into a
-  required relationship's `where_` is checked like the client's.
+  `beforeCount`. `extra` is not checked either. A required relationship's
+  scope goes in `ListQuery::required_scope`, keyed by its path in
+  `required` (`assignee`, `assignee.team`): ANDed into that
+  `Required::where_` after the check, never checked itself. (`Required`
+  cannot carry it: gqlize-rs builds it field by field.) A path that names
+  no required relationship is an error.
 - **Writes.** `Permission::refuse_denied_fields()` (default `false`) on the
   request's bag (`ScopeCx::permission`): the client's `where` of an
   update, delete, restore and select, and of every nested verb (against

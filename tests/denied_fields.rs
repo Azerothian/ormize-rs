@@ -25,7 +25,7 @@ impl Permission for Bag {
     fn field(&self, model: &str, field: &str) -> bool {
         !matches!(
             (model, field),
-            ("Task", "secret" | "ownerId" | "id") | ("User", "email")
+            ("Task", "secret" | "ownerId" | "id") | ("User", "email") | ("Badge", "code" | "label")
         )
     }
     fn relationship(&self, model: &str, rel: &str, _target: &str) -> bool {
@@ -50,6 +50,14 @@ impl Permission for Bag {
 
 fn registry() -> Registry {
     let defs: Vec<Definition> = serde_json::from_value(json!([
+        {
+            "name": "Badge",
+            "define": {
+                "code": { "type": "STRING", "primaryKey": true, "writable": true },
+                "label": { "type": "STRING" }
+            },
+            "options": { "timestamps": false }
+        },
         {
             "name": "User",
             "define": { "name": { "type": "STRING" }, "email": { "type": "STRING" } },
@@ -280,6 +288,85 @@ async fn exercise(pool: &Pool) {
         .expect("scoped count");
     assert_eq!(n, 1);
 
+    // a required relationship's scope may name a denied field too
+    // (`required_scope`); the client's `where_` on it is still checked
+    let scoped = |scope: Value| ListQuery {
+        required: vec![Required {
+            relationship: "assignee".into(),
+            where_: Some(json!({ "name": { "ne": "zzz" } })),
+            ..Default::default()
+        }],
+        required_scope: [("assignee".to_string(), scope)].into_iter().collect(),
+        order: vec![("title".into(), false)],
+        ..Default::default()
+    };
+    let rows = gated
+        .list(
+            &**pool,
+            "Task",
+            &scoped(json!({ "email": { "eq": "a@x" } })),
+        )
+        .await
+        .expect("required scope");
+    assert_eq!(
+        rows.iter().map(|r| r["title"].clone()).collect::<Vec<_>>(),
+        [json!("t1")]
+    );
+    let n = gated
+        .count(
+            &**pool,
+            "Task",
+            &scoped(json!({ "email": { "eq": "b@x" } })),
+        )
+        .await
+        .expect("required scope count");
+    assert_eq!(n, 2);
+    let e = gated
+        .list(
+            &**pool,
+            "Task",
+            &ListQuery {
+                required_scope: [("nope".to_string(), json!({}))].into_iter().collect(),
+                ..scoped(json!({}))
+            },
+        )
+        .await
+        .expect_err("unknown path");
+    assert!(
+        e.message.contains("names no required relationship"),
+        "{e:?}"
+    );
+
+    // a primary key of another name than `id` is the row's identity too:
+    // filtering and sorting on it are never refused; its other fields are
+    w.mutate(
+        "Badge",
+        &MutationArgs {
+            create: vec![json!({ "code": "b1", "label": "one" })],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("badge");
+    let rows = gated
+        .list(
+            &**pool,
+            "Badge",
+            &ListQuery {
+                where_: Some(json!({ "code": { "eq": "b1" } })),
+                order: vec![("code".into(), true)],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("key filter");
+    assert_eq!(rows.len(), 1);
+    let e = gated
+        .list(&**pool, "Badge", &q(json!({ "label": { "eq": "one" } })))
+        .await
+        .expect_err("label");
+    forbidden(e, "Badge", "label", "filter");
+
     // writes: refused when the permission asks for it; the scope (which
     // names `ownerId`) still applies
     let strict = ScopeCx::new(Some(Arc::new(Bag { strict: true })), json!({}));
@@ -371,12 +458,58 @@ async fn denied_fields_on_postgres() {
     };
     let pool =
         ormize::adapter::sea_orm::pool(sea_orm::Database::connect(&a).await.expect("connect"));
-    for t in ["Tasks", "Users"] {
+    for t in ["Tasks", "Users", "Badges"] {
         pool.execute(ormize::adapter::Stmt::raw(format!(
             "DROP TABLE IF EXISTS \"{t}\""
         )))
         .await
         .expect("drop");
     }
+    exercise(&pool).await;
+}
+
+/// A MySQL pool's tables dropped, for a rerun.
+#[cfg(feature = "mysql")]
+async fn drop_mysql(pool: &Pool) {
+    pool.execute(ormize::adapter::Stmt::raw("SET FOREIGN_KEY_CHECKS = 0"))
+        .await
+        .expect("fk off");
+    for t in ["Tasks", "Users", "Badges"] {
+        pool.execute(ormize::adapter::Stmt::raw(format!(
+            "DROP TABLE IF EXISTS `{t}`"
+        )))
+        .await
+        .expect("drop");
+    }
+    pool.execute(ormize::adapter::Stmt::raw("SET FOREIGN_KEY_CHECKS = 1"))
+        .await
+        .expect("fk on");
+}
+
+#[cfg(all(feature = "mysql", feature = "sea-orm"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn denied_fields_on_mysql_sea_orm() {
+    let Ok(a) = std::env::var("ORMIZE_MYSQL_A") else {
+        eprintln!("ORMIZE_MYSQL_A unset: skipped");
+        return;
+    };
+    let pool =
+        ormize::adapter::sea_orm::pool(sea_orm::Database::connect(&a).await.expect("connect"));
+    drop_mysql(&pool).await;
+    exercise(&pool).await;
+}
+
+#[cfg(all(feature = "mysql", feature = "diesel"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn denied_fields_on_mysql_diesel() {
+    let Ok(b) = std::env::var("ORMIZE_MYSQL_B") else {
+        eprintln!("ORMIZE_MYSQL_B unset: skipped");
+        return;
+    };
+    let pool =
+        ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncMysqlConnection>(&b)
+            .await
+            .expect("connect");
+    drop_mysql(&pool).await;
     exercise(&pool).await;
 }

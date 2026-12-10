@@ -2,6 +2,7 @@
 //! counts, required-relationship filters, related rows. GraphQL-free: offsets
 //! and limits arrive decided (a projection turns cursors into them).
 
+use indexmap::IndexMap;
 use sea_query::Condition;
 use sea_query::{Alias, Expr, ExprTrait, Func, Query, SimpleExpr};
 
@@ -82,6 +83,13 @@ pub struct ListQuery {
     /// Counts ignore it, as they do `limit` and `offset`.
     pub after: Option<Map<String, Value>>,
     pub required: Vec<Required>,
+    /// Filters on required relationships that are not the client's (a row
+    /// scope on the target), by the relationship's path in `required`
+    /// (`assignee`, `assignee.team` for a nested one): ANDed into that
+    /// `Required::where_`, and, like `scope_where`, never refused by
+    /// [`Reader::permission`]. A path naming no required relationship is an
+    /// error.
+    pub required_scope: IndexMap<String, Value>,
     /// An extra condition already in column terms (a parent link, a scope).
     pub extra: Option<Condition>,
     /// Soft-deleted rows of a paranoid model.
@@ -174,6 +182,58 @@ impl<'a> Reader<'a> {
             self.check_required(gates, self.model(&a.target)?, &r.nested)?;
         }
         Ok(())
+    }
+
+    /// `required` with each `required_scope` filter ANDed into the
+    /// relationship it names (after [`Self::check_fields`], so the scope's
+    /// filters are never checked).
+    fn scoped_required(&self, q: &ListQuery) -> Result<Vec<Required>, OrmError> {
+        fn walk(
+            required: &[Required],
+            prefix: &str,
+            scope: &IndexMap<String, Value>,
+            used: &mut usize,
+        ) -> Vec<Required> {
+            required
+                .iter()
+                .map(|r| {
+                    let path = if prefix.is_empty() {
+                        r.relationship.clone()
+                    } else {
+                        format!("{prefix}.{}", r.relationship)
+                    };
+                    let mut r = r.clone();
+                    if let Some(w) = scope.get(&path) {
+                        *used += 1;
+                        r.where_ = crate::scope::merge_where(r.where_.take(), Some(w));
+                    }
+                    r.nested = walk(&r.nested, &path, scope, used);
+                    r
+                })
+                .collect()
+        }
+        if q.required_scope.is_empty() {
+            return Ok(q.required.clone());
+        }
+        let mut used = 0;
+        let out = walk(&q.required, "", &q.required_scope, &mut used);
+        if used != q.required_scope.len() {
+            let unknown: Vec<&String> = q
+                .required_scope
+                .keys()
+                .filter(|k| {
+                    let mut seen = 0;
+                    let one: IndexMap<String, Value> =
+                        [((*k).clone(), Value::Null)].into_iter().collect();
+                    walk(&q.required, "", &one, &mut seen);
+                    seen == 0
+                })
+                .collect();
+            return Err(OrmError::msg(format!(
+                "`required_scope` names no required relationship: {unknown:?}"
+            )));
+        }
+        Ok(out)
     }
 
     /// The client's filter and the scope's, together.
@@ -485,6 +545,7 @@ impl<'a> Reader<'a> {
             q.offset,
             q.after,
             format!("{:?}", q.required),
+            q.required_scope,
             format!("{:?}", q.extra),
             format!("{:?}", q.deleted),
             q.no_before_find,
@@ -538,8 +599,9 @@ impl<'a> Reader<'a> {
     async fn list_raw(&self, db: Db<'_>, m: &Model, q: &ListQuery) -> Result<Vec<Row>, OrmError> {
         self.sent();
         let where_ = Self::full_where(q.where_.as_ref(), q.scope_where.as_ref());
+        let required = self.scoped_required(q)?;
         let condition =
-            self.condition_deleted(m, where_.as_ref(), &q.required, q.extra.as_ref(), q.deleted)?;
+            self.condition_deleted(m, where_.as_ref(), &required, q.extra.as_ref(), q.deleted)?;
         let condition = self.with_keyset(m, q, condition)?;
         let find = Find {
             condition,
@@ -587,8 +649,9 @@ impl<'a> Reader<'a> {
             where_ = v.get("where").cloned().filter(|w| !w.is_null());
         }
         let where_ = Self::full_where(where_.as_ref(), q.scope_where.as_ref());
+        let required = self.scoped_required(q)?;
         let condition =
-            self.condition_deleted(m, where_.as_ref(), &q.required, q.extra.as_ref(), q.deleted)?;
+            self.condition_deleted(m, where_.as_ref(), &required, q.extra.as_ref(), q.deleted)?;
         let n = self.entity(m)?.count(db, condition).await?;
         if hooks && m.methods.hooks.contains_key("afterCount") {
             let mut v = Value::from(n);
@@ -622,8 +685,9 @@ impl<'a> Reader<'a> {
             where_ = v.get("where").cloned().filter(|w| !w.is_null());
         }
         let where_ = Self::full_where(where_.as_ref(), q.scope_where.as_ref());
+        let required = self.scoped_required(q)?;
         let condition =
-            self.condition_deleted(m, where_.as_ref(), &q.required, q.extra.as_ref(), q.deleted)?;
+            self.condition_deleted(m, where_.as_ref(), &required, q.extra.as_ref(), q.deleted)?;
         let rows = self.join_rows(m, joins)?;
         let total: SimpleExpr = Func::coalesce([
             SimpleExpr::from(Func::sum(rows)),
@@ -736,13 +800,9 @@ impl<'a> Reader<'a> {
         self.check_fields(rm, q)?;
         let ralias = Alias::new(&rm.name);
         let where_ = Self::full_where(q.where_.as_ref(), q.scope_where.as_ref());
-        let condition = self.condition_deleted(
-            rm,
-            where_.as_ref(),
-            &q.required,
-            q.extra.as_ref(),
-            q.deleted,
-        )?;
+        let required = self.scoped_required(q)?;
+        let condition =
+            self.condition_deleted(rm, where_.as_ref(), &required, q.extra.as_ref(), q.deleted)?;
         let condition = self.with_keyset(rm, q, condition)?;
         let order = self.order(rm, &q.order)?;
         let mut sub = Query::select();
