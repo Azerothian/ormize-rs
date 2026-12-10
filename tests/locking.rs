@@ -295,3 +295,49 @@ async fn versions_on_postgres_diesel() {
     }
     exercise(&pool).await;
 }
+
+/// A MySQL pool's tables dropped, for a rerun.
+#[cfg(feature = "mysql")]
+async fn drop_mysql(pool: &Pool) {
+    pool.execute(ormize::adapter::Stmt::raw("SET FOREIGN_KEY_CHECKS = 0"))
+        .await
+        .expect("fk off");
+    for t in ["Docs", "Notes", "Plains"] {
+        pool.execute(ormize::adapter::Stmt::raw(format!(
+            "DROP TABLE IF EXISTS `{t}`"
+        )))
+        .await
+        .expect("drop");
+    }
+    pool.execute(ormize::adapter::Stmt::raw("SET FOREIGN_KEY_CHECKS = 1"))
+        .await
+        .expect("fk on");
+}
+
+#[cfg(all(feature = "mysql", feature = "sea-orm"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_on_mysql_sea_orm() {
+    let Ok(a) = std::env::var("ORMIZE_MYSQL_A") else {
+        eprintln!("ORMIZE_MYSQL_A unset: skipped");
+        return;
+    };
+    let pool =
+        ormize::adapter::sea_orm::pool(sea_orm::Database::connect(&a).await.expect("connect"));
+    drop_mysql(&pool).await;
+    exercise(&pool).await;
+}
+
+#[cfg(all(feature = "mysql", feature = "diesel"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_on_mysql_diesel() {
+    let Ok(b) = std::env::var("ORMIZE_MYSQL_B") else {
+        eprintln!("ORMIZE_MYSQL_B unset: skipped");
+        return;
+    };
+    let pool =
+        ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncMysqlConnection>(&b)
+            .await
+            .expect("connect");
+    drop_mysql(&pool).await;
+    exercise(&pool).await;
+}
