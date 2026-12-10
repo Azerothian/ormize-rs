@@ -63,6 +63,8 @@ pub struct RlsSqlOptions {
 struct RlsModel<'a> {
     def_name: &'a str,
     table: &'a str,
+    /// The model's own schema (`options.schema`), when it has one.
+    schema: Option<&'a str>,
     rls: &'a RlsOptions,
     model: &'a Model,
 }
@@ -76,6 +78,7 @@ fn extract_rls_models(registry: &Registry) -> Vec<RlsModel<'_>> {
             m.definition.options.rls.as_ref().map(|rls| RlsModel {
                 def_name: &m.name,
                 table: &m.table,
+                schema: m.schema.as_deref(),
                 rls,
                 model: m,
             })
@@ -201,8 +204,27 @@ fn compile_all(
     Ok(out)
 }
 
-fn regclass(table: &str) -> String {
-    format!("'\"{table}\"'::regclass")
+/// `'"table"'::regclass`, or `'"schema"."table"'::regclass` for a model
+/// with its own schema.
+fn regclass(schema: Option<&str>, table: &str) -> String {
+    match schema {
+        Some(s) => format!(
+            "'{}'::regclass",
+            qualified(Some(s), table).replace('\'', "''")
+        ),
+        None => format!("'\"{table}\"'::regclass"),
+    }
+}
+
+/// The quoted table: `"schema"."table"` for a model with its own schema.
+/// A model without one is left unqualified, as gqlize prints it (even with
+/// [`RlsSqlOptions::schema`]).
+fn qualified(schema: Option<&str>, table: &str) -> String {
+    let qi = PolicyCompiler::quote_identifier;
+    match schema {
+        Some(s) => format!("{}.{}", qi(s), qi(table)),
+        None => qi(table),
+    }
 }
 
 fn sorted_roles(f: &HopFunction) -> Vec<String> {
@@ -370,8 +392,8 @@ pub fn generate_rls_sql(registry: &Registry, options: &RlsSqlOptions) -> Result<
 
     for (m, policies) in models.iter().zip(&compiled) {
         let Some(policies) = policies else { continue };
-        let qt = qi(m.table);
-        let rc = regclass(m.table);
+        let qt = qualified(m.schema, m.table);
+        let rc = regclass(m.schema, m.table);
 
         lines.push("DO $$ BEGIN".into());
         lines.push(format!(
@@ -418,7 +440,7 @@ pub fn generate_rls_sql(registry: &Registry, options: &RlsSqlOptions) -> Result<
         lines.push(String::new());
 
         for policy in policies {
-            lines.push(generate_policy_ddl(policy, m.table));
+            lines.push(generate_policy_ddl(policy, m.schema, m.table));
             lines.push(String::new());
         }
 
@@ -478,8 +500,8 @@ pub fn generate_rls_sql(registry: &Registry, options: &RlsSqlOptions) -> Result<
 }
 
 /// `generatePolicyDdl`: one policy's create / leave / alter / drop+create block.
-fn generate_policy_ddl(policy: &CompiledPolicy, table: &str) -> String {
-    let qt = PolicyCompiler::quote_identifier(table);
+fn generate_policy_ddl(policy: &CompiledPolicy, schema: Option<&str>, table: &str) -> String {
+    let qt = qualified(schema, table);
     let qn = PolicyCompiler::quote_identifier(&policy.name);
     let escaped_name = PolicyCompiler::escape_literal(&policy.name);
     let escaped_table = PolicyCompiler::escape_literal(table);
@@ -513,7 +535,7 @@ fn generate_policy_ddl(policy: &CompiledPolicy, table: &str) -> String {
         "    LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass".into(),
         format!(
             "    WHERE p.polrelid = {} AND p.polname = {escaped_name};",
-            regclass(table)
+            regclass(schema, table)
         ),
         "  IF NOT FOUND THEN".into(),
         format!("    {};", policy.sql),

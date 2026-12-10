@@ -197,7 +197,7 @@ impl<'a> Reader<'a> {
             self.condition_deleted(target, r.where_.as_ref(), &r.nested, None, r.deleted)?;
         let sub = Query::select()
             .expr(Expr::val(1))
-            .from(Alias::new(&target.table))
+            .from(target.table_name())
             .cond_where(link)
             .cond_where(inner)
             .to_owned();
@@ -473,7 +473,7 @@ impl<'a> Reader<'a> {
         };
         let select = Query::select()
             .expr_as(total, Alias::new("n"))
-            .from(Alias::new(&m.table))
+            .from(m.table_name())
             .cond_where(condition)
             .to_owned();
         self.sent();
@@ -496,34 +496,35 @@ impl<'a> Reader<'a> {
                 OrmError::msg(format!("`{}` has no relationship `{}`", parent.name, j.rel))
             })?;
             let target = self.model(&assoc.target)?;
-            let ptab = Alias::new(&parent.table);
-            let ttab = Alias::new(&target.table);
             let column = |m: &Model, field: &str| {
                 m.field(field)
                     .map(|f| f.column.clone())
                     .ok_or_else(|| OrmError::msg(format!("`{}` has no field `{field}`", m.name)))
             };
             let link: SimpleExpr = if assoc.is_btm() {
-                let (table, fk, other) = assoc.join_columns(self.registry).ok_or_else(|| {
+                let (_, fk, other) = assoc.join_columns(self.registry).ok_or_else(|| {
+                    OrmError::msg(format!("`{}.{}` has no join table", parent.name, j.rel))
+                })?;
+                let table = assoc.join_table_name(self.registry).ok_or_else(|| {
                     OrmError::msg(format!("`{}.{}` has no join table", parent.name, j.rel))
                 })?;
                 let tk = assoc.target_key.as_deref().unwrap_or(&target.primary_key);
                 let sub = Query::select()
                     .column(Alias::new(&other))
-                    .from(Alias::new(&table))
+                    .from(table.clone())
                     .and_where(
-                        Expr::col((Alias::new(&table), Alias::new(&fk)))
-                            .equals((ptab.clone(), Alias::new(column(parent, &assoc.source_key)?))),
+                        Expr::col(crate::table::column_of(table, &fk))
+                            .equals(parent.column_name(&column(parent, &assoc.source_key)?)),
                     )
                     .to_owned();
-                Expr::col((ttab.clone(), Alias::new(column(target, tk)?))).in_subquery(sub)
+                Expr::col(target.column_name(&column(target, tk)?)).in_subquery(sub)
             } else {
                 let (tfield, pfield) = match assoc.kind {
                     RelationshipKind::BelongsTo => (&assoc.source_key, &assoc.foreign_key),
                     _ => (&assoc.foreign_key, &assoc.source_key),
                 };
-                Expr::col((ttab.clone(), Alias::new(column(target, tfield)?)))
-                    .equals((ptab.clone(), Alias::new(column(parent, pfield)?)))
+                Expr::col(target.column_name(&column(target, tfield)?))
+                    .equals(parent.column_name(&column(parent, pfield)?))
             };
             let condition =
                 self.condition_deleted(target, j.where_.as_ref(), &[], None, j.deleted)?;
@@ -533,7 +534,7 @@ impl<'a> Reader<'a> {
                     SimpleExpr::from(Func::sum(inner)),
                     SimpleExpr::from(Expr::val(0)),
                 ]))
-                .from(ttab)
+                .from(target.table_name())
                 .cond_where(condition.add(link))
                 .to_owned();
             let matched = SimpleExpr::SubQuery(
@@ -593,7 +594,7 @@ impl<'a> Reader<'a> {
             }
             _ => {}
         }
-        sub.from(Alias::new(&rm.table));
+        sub.from(rm.table_name());
         if !condition.is_empty() {
             sub.cond_where(condition);
         }
@@ -765,7 +766,7 @@ impl<'a> Reader<'a> {
             } else {
                 sea_query::JoinType::LeftJoin
             };
-            select.join_as(join, Alias::new(&target.table), Alias::new(&path), on);
+            select.join_as(join, target.table_name(), Alias::new(&path), on);
             let dotted = path.replace("->", ".");
             for f in target.fields.values() {
                 let c = Expr::col((Alias::new(&path), Alias::new(&f.column)));
@@ -806,7 +807,10 @@ impl<'a> Reader<'a> {
             if matches!(value, Value::Null) {
                 return Ok(None);
             }
-            let (table, fk, other) = assoc.join_columns(self.registry).ok_or_else(|| {
+            let (_, fk, other) = assoc.join_columns(self.registry).ok_or_else(|| {
+                OrmError::msg(format!("`{}.{rel}` has no join table", parent.name))
+            })?;
+            let table = assoc.join_table_name(self.registry).ok_or_else(|| {
                 OrmError::msg(format!("`{}.{rel}` has no join table", parent.name))
             })?;
             let tk = assoc.target_key.as_deref().unwrap_or(&target.primary_key);
@@ -816,12 +820,12 @@ impl<'a> Reader<'a> {
                 .column;
             let sub = Query::select()
                 .column(Alias::new(&other))
-                .from(Alias::new(&table))
+                .from(table)
                 .and_where(Expr::col(Alias::new(&fk)).eq(value_expr(&value)))
                 .to_owned();
-            return Ok(Some(Condition::all().add(
-                Expr::col((Alias::new(&target.table), Alias::new(tcol))).in_subquery(sub),
-            )));
+            return Ok(Some(
+                Condition::all().add(Expr::col(target.column_name(tcol)).in_subquery(sub)),
+            ));
         }
         let (target_col, parent_field) = match assoc.kind {
             RelationshipKind::BelongsTo => (
@@ -964,8 +968,11 @@ fn link_condition(
     assoc: &Association,
 ) -> Result<Condition, OrmError> {
     if assoc.is_btm() {
-        let (table, fk, other) = assoc
+        let (_, fk, other) = assoc
             .join_columns(registry)
+            .ok_or_else(|| OrmError::msg("no join table"))?;
+        let table = assoc
+            .join_table_name(registry)
             .ok_or_else(|| OrmError::msg("no join table"))?;
         let tk = assoc.target_key.as_deref().unwrap_or(&target.primary_key);
         let tcol = &target
@@ -978,14 +985,12 @@ fn link_condition(
             .column;
         let sub = Query::select()
             .column((Alias::new("_j"), Alias::new(&other)))
-            .from_as(Alias::new(&table), Alias::new("_j"))
+            .from_as(table, Alias::new("_j"))
             .and_where(
-                Expr::col((Alias::new("_j"), Alias::new(&fk)))
-                    .equals((Alias::new(&parent.table), Alias::new(pcol))),
+                Expr::col((Alias::new("_j"), Alias::new(&fk))).equals(parent.column_name(pcol)),
             )
             .to_owned();
-        return Ok(Condition::all()
-            .add(Expr::col((Alias::new(&target.table), Alias::new(tcol))).in_subquery(sub)));
+        return Ok(Condition::all().add(Expr::col(target.column_name(tcol)).in_subquery(sub)));
     }
     let (t_col, p_col) = match assoc.kind {
         RelationshipKind::BelongsTo => (
@@ -1009,10 +1014,10 @@ fn link_condition(
                 .column,
         ),
     };
-    Ok(Condition::all().add(
-        Expr::col((Alias::new(&target.table), Alias::new(t_col)))
-            .equals((Alias::new(&parent.table), Alias::new(p_col))),
-    ))
+    Ok(
+        Condition::all()
+            .add(Expr::col(target.column_name(t_col)).equals(parent.column_name(p_col))),
+    )
 }
 
 fn value_expr(value: &Value) -> sea_query::SimpleExpr {

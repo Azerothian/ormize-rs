@@ -20,6 +20,9 @@ GraphQL-free model layer, over a pluggable database adapter:
   or gqlize `Definition`s kept as data. Models without a SeaORM entity run
   from their metadata (`table::TableEntity`) on any adapter. Associations (`belongsTo`, `hasOne`, `hasMany`,
   `belongsToMany`), soft delete, hooks (model and global), methods.
+- **Schemas.** `options.schema` (or a SeaORM entity's `schema_name`, or a
+  Diesel `schema.table`) puts a model's table in a Postgres schema; every
+  statement ormize builds, RLS DDL included, names it `schema.table`.
 - **Reads and writes.** Portable `where` trees, ordering, paging, counts,
   includes, and gqlize's relationship verbs on create / update / delete, all
   on either adapter. SQLite, Postgres and MySQL.

@@ -179,7 +179,12 @@ impl ColumnExt {
         Ok(def)
     }
 
-    fn alter_sql(&self, table: &str, backend: Backend) -> Result<String, OrmError> {
+    fn alter_sql(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        backend: Backend,
+    ) -> Result<String, OrmError> {
         if !is_plain_ident(&self.column) {
             return Err(OrmError::msg(format!(
                 "model extension `{table}`: `{}` is not a plain SQL column name",
@@ -193,7 +198,7 @@ impl ColumnExt {
             backend,
         )?;
         let stmt = Table::alter()
-            .table(Alias::new(table))
+            .table(crate::table::table_name(schema, table))
             .add_column(self.column_def()?)
             .to_owned();
         Ok(backend.build_schema(&stmt).sql)
@@ -955,6 +960,10 @@ impl ModelExtensions {
                             needs_attach = true;
                             Some(JoinTable {
                                 table: through.clone(),
+                                schema: registry
+                                    .models
+                                    .get(model_name)
+                                    .and_then(|m| m.schema.clone()),
                                 timestamps: None,
                                 entity: None,
                             })
@@ -1010,7 +1019,7 @@ impl ModelExtensions {
                 OrmError::msg(format!("model extension: unknown model `{model_name}`"))
             })?;
             for col in &ext.columns {
-                out.push(col.alter_sql(&model.table, backend)?);
+                out.push(col.alter_sql(model.schema.as_deref(), &model.table, backend)?);
             }
         }
         Ok(out)
@@ -1042,12 +1051,13 @@ impl ModelExtensions {
             let model = registry.model(model_name).ok_or_else(|| {
                 OrmError::msg(format!("model extension: unknown model `{model_name}`"))
             })?;
-            let existing = existing_columns(conn, backend, &model.table).await?;
+            let existing =
+                existing_columns(conn, backend, model.schema.as_deref(), &model.table).await?;
             for col in &ext.columns {
                 if existing.contains(&col.column) {
                     continue;
                 }
-                let sql = col.alter_sql(&model.table, backend)?;
+                let sql = col.alter_sql(model.schema.as_deref(), &model.table, backend)?;
                 conn.execute(Stmt::raw(sql)).await?;
                 added += 1;
             }
@@ -1077,29 +1087,52 @@ fn mark_fk(model: &mut Model, field: &str, target: &str) {
 async fn existing_columns(
     conn: &dyn Connection,
     backend: Backend,
+    schema: Option<&str>,
     table: &str,
 ) -> Result<BTreeSet<String>, OrmError> {
-    let (stmt, col_name) = match backend {
-        Backend::Sqlite => (
+    let text = |s: &str| SqlValue::String(Some(s.to_string()));
+    // a model with a schema is looked up in it (SQLite: an attached database)
+    let (stmt, col_name) = match (backend, schema) {
+        (Backend::Sqlite, None) => (
+            Stmt::new("SELECT name FROM pragma_table_info(?)", vec![text(table)]),
+            "name",
+        ),
+        (Backend::Sqlite, Some(s)) => (
             Stmt::new(
-                "SELECT name FROM pragma_table_info(?)",
-                vec![SqlValue::String(Some(table.to_string()))],
+                "SELECT name FROM pragma_table_info(?, ?)",
+                vec![text(table), text(s)],
             ),
             "name",
         ),
-        Backend::Postgres => (
+        (Backend::Postgres, None) => (
             Stmt::new(
                 "SELECT column_name FROM information_schema.columns \
                  WHERE table_schema = current_schema() AND table_name = $1",
-                vec![SqlValue::String(Some(table.to_string()))],
+                vec![text(table)],
             ),
             "column_name",
         ),
-        Backend::MySql => (
+        (Backend::Postgres, Some(s)) => (
+            Stmt::new(
+                "SELECT column_name FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = $2",
+                vec![text(s), text(table)],
+            ),
+            "column_name",
+        ),
+        (Backend::MySql, None) => (
             Stmt::new(
                 "SELECT column_name FROM information_schema.columns \
                  WHERE table_schema = DATABASE() AND table_name = ?",
-                vec![SqlValue::String(Some(table.to_string()))],
+                vec![text(table)],
+            ),
+            "column_name",
+        ),
+        (Backend::MySql, Some(s)) => (
+            Stmt::new(
+                "SELECT column_name FROM information_schema.columns \
+                 WHERE table_schema = ? AND table_name = ?",
+                vec![text(s), text(table)],
             ),
             "column_name",
         ),
