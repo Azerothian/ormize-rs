@@ -152,7 +152,93 @@ fn now() -> String {
 
 impl<'a> Writer<'a> {
     fn reader(&self) -> Reader<'a> {
-        Reader::new(self.registry, self.backend)
+        let mut r = Reader::new(self.registry, self.backend);
+        // the rows a write reads and returns carry the sides the request
+        // includes ([`crate::side`])
+        r.side_gate = self.scope.and_then(|s| s.permission.clone());
+        r
+    }
+
+    /// Whether the request includes side `side` of `m`
+    /// ([`crate::permission::Permission::side`] on the scope's permission).
+    fn side_included(&self, m: &Model, side: &str) -> bool {
+        crate::permission::Gates(self.scope.and_then(|s| s.permission.as_deref()))
+            .side(&m.name, side)
+    }
+
+    /// The sides of `m` the request includes.
+    fn included_sides(&self, m: &Model) -> Vec<String> {
+        m.sides
+            .keys()
+            .filter(|s| self.side_included(m, s))
+            .cloned()
+            .collect()
+    }
+
+    /// Write the side rows of the record `row` of `m` ([`crate::side`]):
+    /// each side with values in `sides` (column-keyed), inserted on a
+    /// create and upserted otherwise; a side's version column takes the
+    /// owner's `version` (and is raised on a side row not otherwise
+    /// written).
+    async fn write_sides(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        row: &Row,
+        sides: &indexmap::IndexMap<String, Map<String, Value>>,
+        version: Option<&Value>,
+        create: bool,
+    ) -> Result<(), OrmError> {
+        let key = row.get(&m.primary_key).cloned().unwrap_or(Value::Null);
+        for (name, side) in &m.sides {
+            let mut values = sides.get(name).cloned().unwrap_or_default();
+            if let (Some(column), Some(v)) = (&side.version, version) {
+                if values.is_empty() {
+                    if !create {
+                        let mut raise = Map::new();
+                        raise.insert(column.clone(), v.clone());
+                        side.update(db, &key, &raise).await?;
+                    }
+                    continue;
+                }
+                values.insert(column.clone(), v.clone());
+            }
+            if values.is_empty() {
+                continue;
+            }
+            if create {
+                side.insert(db, &key, &values).await?;
+            } else {
+                side.upsert(db, &key, &values).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stamp (or clear) the soft-delete columns of the side rows of `row`
+    /// that share them, with the owner's `values` (field-keyed).
+    async fn stamp_sides(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        row: &Row,
+        values: &Map<String, Value>,
+    ) -> Result<(), OrmError> {
+        let key = row.get(&m.primary_key).cloned().unwrap_or(Value::Null);
+        let version = m.version.as_ref().and_then(|v| values.get(v));
+        for side in m.sides.values().filter(|s| s.soft_delete) {
+            let mut stamp = Map::new();
+            for f in &side.stamps {
+                if let Some(v) = values.get(&f.name) {
+                    stamp.insert(f.column.clone(), v.clone());
+                }
+            }
+            if let (Some(column), Some(v)) = (&side.version, version) {
+                stamp.insert(column.clone(), v.clone());
+            }
+            side.update(db, &key, &stamp).await?;
+        }
+        Ok(())
     }
 
     fn model(&self, name: &str) -> Result<&'a Model, OrmError> {
@@ -194,6 +280,10 @@ impl<'a> Writer<'a> {
     /// before the scope is merged in: a scope may name what the client may
     /// not.
     fn check_client_where(&self, model: &str, w: Option<&Value>) -> Result<(), OrmError> {
+        if let Some(w) = w.filter(|_| self.registry.models.values().any(|m| !m.sides.is_empty())) {
+            let included = |m: &Model, s: &str| self.side_included(m, s);
+            crate::side::check_where(self.registry, &included, model, w)?;
+        }
         let Some(p) = self
             .scope
             .and_then(|s| s.permission.as_deref())
@@ -687,6 +777,11 @@ impl<'a> Writer<'a> {
         let mut out = Map::new();
         for (name, f) in &m.fields {
             let Some(v) = input.get(name) else { continue };
+            if let Some(side) = f.side.as_deref() {
+                if !self.side_included(m, side) {
+                    return Err(crate::side::not_included(&m.name, side, name));
+                }
+            }
             // the version is ormize's to write (optimistic locking)
             if m.version.as_deref() == Some(name) {
                 continue;
@@ -725,7 +820,8 @@ impl<'a> Writer<'a> {
             let violates = match values.get(&f.name) {
                 Some(Value::Null) => true,
                 Some(_) => false,
-                None => creating && !f.auto_populated,
+                // a side row is written only for the sides given values
+                None => creating && !f.auto_populated && f.side.is_none(),
             };
             if violates {
                 errs.push(format!(
@@ -804,7 +900,7 @@ impl<'a> Writer<'a> {
 
     /// Whether `m`'s writes go row by row: write hooks, or a version.
     fn row_by_row(registry: &Registry, m: &Model) -> bool {
-        hook::any(registry, m) || m.version.is_some()
+        hook::any(registry, m) || m.version.is_some() || !m.sides.is_empty()
     }
 
     /// [`Self::update_rows`] as one statement over `condition` (the rows'
@@ -824,11 +920,21 @@ impl<'a> Writer<'a> {
             values.insert("updatedAt".into(), Value::String(now()));
         }
         let cols = to_columns(m, &values);
-        if cols.is_empty() {
+        let n = if cols.is_empty() {
             // nothing to write: nothing was refused either
-            return Ok(rows.len() as u64);
+            rows.len() as u64
+        } else {
+            self.reader().entity(m)?.update(db, cols, condition).await?
+        };
+        if !m.sides.is_empty() && n > 0 {
+            // the side rows, after the owner's (row by row: one row here)
+            let (_, sides) = m.split_sides(&values);
+            let version = m.version.as_ref().and_then(|v| values.get(v));
+            for row in rows {
+                self.write_sides(db, m, row, &sides, version, false).await?;
+            }
         }
-        self.reader().entity(m)?.update(db, cols, condition).await
+        Ok(n)
     }
 
     /// The row's key, and on a versioned model its version as read: the
@@ -909,6 +1015,9 @@ impl<'a> Writer<'a> {
             self.stale_or_refused(db, m, row).await?;
             return Ok(None);
         }
+        if matches!(op, WriteOp::Delete | WriteOp::Restore) && !m.sides.is_empty() {
+            self.stamp_sides(db, m, row, &values).await?;
+        }
         if hooked {
             let after = self.fetch_row(db, m, row).await?;
             self.after_write(db, m, op, soft, Some(row), after.as_ref())
@@ -944,6 +1053,11 @@ impl<'a> Writer<'a> {
         if deleted == 0 {
             self.stale_or_refused(db, m, row).await?;
             return Ok(false);
+        }
+        // the side rows go with it (the side DDL's foreign key cascades too)
+        let key = row.get(&m.primary_key).cloned().unwrap_or(Value::Null);
+        for side in m.sides.values() {
+            side.delete(db, &key).await?;
         }
         if hooked {
             self.after_write(db, m, WriteOp::Delete, false, Some(row), None)
@@ -1007,6 +1121,17 @@ impl<'a> Writer<'a> {
     /// A row as the database holds it now (by its key, soft-deleted or not;
     /// no find hooks).
     async fn fetch_row(&self, db: Db<'_>, m: &Model, row: &Row) -> Result<Option<Row>, OrmError> {
+        self.fetch_row_sides(db, m, row, None).await
+    }
+
+    /// [`Self::fetch_row`] with the sides `sides` (`None`: every side).
+    async fn fetch_row_sides(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        row: &Row,
+        sides: Option<Vec<String>>,
+    ) -> Result<Option<Row>, OrmError> {
         let found = self
             .reader()
             .entity(m)?
@@ -1015,6 +1140,7 @@ impl<'a> Writer<'a> {
                 Find {
                     condition: Self::pk_condition(m, &[row]),
                     limit: Some(1),
+                    sides,
                     ..Default::default()
                 },
             )
@@ -1169,7 +1295,25 @@ impl<'a> Writer<'a> {
             .insert(db, to_columns(m, &values))
             .await?;
         let mut row = to_fields(m, inserted, self.backend);
-        if write_hooked {
+        if !m.sides.is_empty() {
+            // then each side given values, with the owner's key; the row as
+            // written, with the sides the request includes
+            let (_, sides) = m.split_sides(&values);
+            let version = m.version.as_ref().and_then(|v| values.get(v));
+            self.write_sides(db, m, &row, &sides, version, true).await?;
+            if write_hooked {
+                if let Some(full) = self.fetch_row(db, m, &row).await? {
+                    self.after_write(db, m, WriteOp::Create, false, None, Some(&full))
+                        .await?;
+                }
+            }
+            if let Some(r) = self
+                .fetch_row_sides(db, m, &row, Some(self.included_sides(m)))
+                .await?
+            {
+                row = r;
+            }
+        } else if write_hooked {
             self.after_write(db, m, WriteOp::Create, false, None, Some(&row))
                 .await?;
         }
