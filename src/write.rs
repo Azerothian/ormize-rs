@@ -777,7 +777,7 @@ impl<'a> Writer<'a> {
         let mut out = Map::new();
         for (name, f) in &m.fields {
             let Some(v) = input.get(name) else { continue };
-            if let Some(side) = f.side.as_deref() {
+            if let Some(side) = m.side_name(name) {
                 if !self.side_included(m, side) {
                     return Err(crate::side::not_included(&m.name, side, name));
                 }
@@ -821,7 +821,7 @@ impl<'a> Writer<'a> {
                 Some(Value::Null) => true,
                 Some(_) => false,
                 // a side row is written only for the sides given values
-                None => creating && !f.auto_populated && f.side.is_none(),
+                None => creating && !f.auto_populated && m.side_name(&f.name).is_none(),
             };
             if violates {
                 errs.push(format!(
@@ -919,7 +919,19 @@ impl<'a> Writer<'a> {
         if Self::has_timestamps(m) {
             values.insert("updatedAt".into(), Value::String(now()));
         }
-        let cols = to_columns(m, &values);
+        let mut cols = to_columns(m, &values);
+        let (_, side_values) = m.split_sides(&values);
+        if cols.is_empty() && side_values.values().any(|v| !v.is_empty()) && rows.len() == 1 {
+            // only side fields change: the owner's row is still written (its
+            // key set to itself), so the database decides whether the record
+            // may be updated (row-level security, triggers) before any side
+            // row is (a model with sides writes row by row: one row here)
+            for k in &m.primary_keys {
+                if let (Some(f), Some(v)) = (m.field(k), rows[0].get(k)) {
+                    cols.insert(f.column.clone(), v.clone());
+                }
+            }
+        }
         let n = if cols.is_empty() {
             // nothing to write: nothing was refused either
             rows.len() as u64
@@ -1023,6 +1035,9 @@ impl<'a> Writer<'a> {
             self.after_write(db, m, op, soft, Some(row), after.as_ref())
                 .await?;
         }
+        // a hook may have set a side the request excludes: written, but not
+        // returned (an excluded side's fields are absent from rows)
+        values.retain(|k, _| m.side_name(k).is_none_or(|s| self.side_included(m, s)));
         Ok(Some(values))
     }
 

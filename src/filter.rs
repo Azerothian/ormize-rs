@@ -463,7 +463,7 @@ impl Bind {
         let ty = model
             .entity
             .as_ref()
-            .filter(|_| meta.side.is_none())
+            .filter(|_| model.side_name(&meta.name).is_none())
             .and_then(|e| e.0.columns().into_iter().find(|c| c.name == meta.column))
             .map(|c| c.ty)
             .unwrap_or_else(|| crate::convert::column_type(&meta.data_type));
@@ -593,7 +593,7 @@ fn field_column(
     meta: &crate::model::FieldMeta,
     parent_ref: Parent<'_>,
 ) -> Expr {
-    let Some(side) = meta.side.as_deref().and_then(|s| model.sides.get(s)) else {
+    let Some(side) = model.side_name(&meta.name).and_then(|s| model.sides.get(s)) else {
         return qcol(qualified(cx, parent_ref), &meta.column);
     };
     if let (Parent::Table(_), Some(used)) = (parent_ref, &cx.side_joins) {

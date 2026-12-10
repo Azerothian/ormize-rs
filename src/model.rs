@@ -41,11 +41,6 @@ pub struct FieldMeta {
     /// The column's own deprecation (`define[field].deprecated`; the
     /// definition's `deprecations.fields` map wins over it).
     pub deprecated: Option<String>,
-    /// The side table ([`Model::sides`]) the field lives in: a flattened
-    /// field `reports.category` has `side: Some("reports")` and its column
-    /// is the side's own (`category`). `None`: a column of the model's own
-    /// table.
-    pub side: Option<String>,
 }
 
 /// One relationship, resolved (gqlize's `Association`).
@@ -740,7 +735,6 @@ fn base_model(def: Definition) -> Model {
                 ddl_not_null: true,
                 unique: false,
                 deprecated: None,
-                side: None,
             },
         );
     }
@@ -792,7 +786,6 @@ fn base_model(def: Definition) -> Model {
             ddl_not_null: true,
             unique: false,
             deprecated: None,
-            side: None,
         });
         f.auto_populated = true;
     }
@@ -840,7 +833,6 @@ pub(crate) fn field_meta(name: &str, f: &FieldDefinition) -> FieldMeta {
         ddl_not_null: f.allow_null == Some(false),
         unique: matches!(&f.unique, Some(v) if v.as_bool() != Some(false) && !v.is_null()),
         deprecated: f.deprecated.clone(),
-        side: None,
     }
 }
 
@@ -862,7 +854,6 @@ fn timestamp(name: &str) -> FieldMeta {
         ddl_not_null: true,
         unique: false,
         deprecated: None,
-        side: None,
     }
 }
 
@@ -929,7 +920,6 @@ fn add_foreign_key(
                     ddl_not_null: false,
                     unique: false,
                     deprecated: None,
-                    side: None,
                 },
             );
         }

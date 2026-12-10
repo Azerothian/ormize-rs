@@ -327,6 +327,9 @@ pub fn check_where(
             if m.field(column).is_some() && !gates.field_of(m, column) {
                 return Err(forbidden_field(model, column, "filter"));
             }
+        } else if let Some(op) = m.methods.where_operators.get(key) {
+            // a `where` operator stands for the filter it expands to
+            check_where(registry, gates, model, &op(v)?)?;
         }
     }
     Ok(())

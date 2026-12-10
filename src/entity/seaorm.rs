@@ -863,7 +863,6 @@ where
                     ddl_not_null: !def.is_null(),
                     unique: def.is_unique(),
                     deprecated: self.column_deprecations.get(&name).cloned(),
-                    side: None,
                 },
             );
         }
