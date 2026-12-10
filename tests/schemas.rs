@@ -12,7 +12,9 @@
 
 use ormize::adapter::Backend;
 use ormize::{Definition, Registry};
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(feature = "postgres")]
+use serde_json::Value;
 
 #[cfg(feature = "postgres")]
 mod common;
