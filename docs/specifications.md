@@ -110,7 +110,7 @@ Re-exports at the crate root: `Definition`, `DefinitionError`, `Registry`,
 | `sqlite` | yes | SQLite drivers for whichever adapters are on (`sqlx-sqlite`, `diesel-async/sqlite`). |
 | `postgres` | no | Postgres drivers (`sqlx-postgres` with rustls for SeaORM, `diesel-async/postgres` over `tokio-postgres`). |
 | `mysql` | no | MySQL drivers (`sqlx-mysql` with rustls for SeaORM, `diesel-async/mysql` over `mysql_async`). |
-| `chrono` | yes | chrono values as well as `time` ones: SeaORM entities with chrono fields, and chrono `sea_query::Value`s handed in (§6.2). Turns on sea-query's and SeaORM's `with-chrono`. Off, nothing in ormize depends on chrono. |
+| `chrono` | no | chrono values as well as `time` ones: SeaORM entities with chrono fields, and chrono `sea_query::Value`s handed in (§6.2). Turns on sea-query's and SeaORM's `with-chrono`. Off, nothing in ormize depends on chrono. |
 
 `adapter::diesel` refuses to compile (`compile_error!`) without at least one
 of `sqlite`, `postgres`, `mysql`. sea-query is always built with all three
