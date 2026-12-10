@@ -33,7 +33,8 @@ GraphQL-free model layer, over a pluggable database adapter:
 - **Schemas.** `options.schema` (or a SeaORM entity's `schema_name`, or a
   Diesel `schema.table`) puts a model's table in a Postgres schema; every
   statement ormize builds, RLS DDL included, names it `schema.table`.
-- **Reads and writes.** Portable `where` trees, ordering, paging, counts,
+- **Reads and writes.** Portable `where` trees, ordering, paging (offset,
+  or keyset with an `after` cursor on the sort plus the key), counts,
   includes, and gqlize's relationship verbs on create / update / delete, all
   on either adapter. SQLite, Postgres and MySQL.
 - **Permissions and scopes.** Role-based permissions and row scopes, checked

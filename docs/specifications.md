@@ -720,6 +720,7 @@ pub struct ListQuery {
     pub where_: Option<Value>,
     pub order: Vec<(String, bool)>,     // (field, descending)
     pub limit: Option<u64>, pub offset: Option<u64>,
+    pub after: Option<Map<String, Value>>, // keyset cursor (§8.3)
     pub required: Vec<Required>,
     pub extra: Option<Condition>,       // already in column terms
     pub deleted: Deleted,               // Exclude (default) | Include | Only
@@ -740,7 +741,22 @@ relationship (with its own `where`, `deleted` and nested requirements).
 maps fields to columns (an unknown field fails), then adds the **primary
 key ascending** as a tiebreaker unless the last entry already is the
 primary key. A composite key appends every key column not already present.
-A geometry field cannot be ordered by (§6.1).
+A geometry field cannot be ordered by (§6.1). `Reader::order_fields` is the
+same list in field terms.
+
+**Keyset paging.** `ListQuery::after` is a cursor: the previous page's last
+row's value for every field of `order_fields` (the declared order, then
+the key), field-keyed; `Reader::cursor(model, order, row)` makes it. A
+list (and an eager find) with a cursor reads only the rows after it in
+that order: `Reader::keyset_where` turns it into a portable `where`,
+`a > x OR (a = x AND b > y) OR ...` (`<` for a descending field), ANDed
+into the read's condition, so its values bind as the columns' own types
+(§7.2). Because the key ends every order, pages never skip or repeat a row
+however many rows share a sort value. A cursor missing an ordered field,
+holding one that is not ordered, or holding a `null` (databases disagree
+on where nulls sort) is refused. `limit` sizes the page; `offset` still
+applies (after the cursor); counts ignore the cursor. Encoding cursors for
+a wire (gqlize's) is the projection's business.
 
 ### 8.4 `list` and `count`
 

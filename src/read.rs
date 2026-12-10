@@ -70,6 +70,12 @@ pub struct ListQuery {
     pub order: Vec<(String, bool)>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    /// Keyset paging: only rows after this one in the list's order. The
+    /// values of the previous page's last row for every field the order
+    /// resolves to (the given order, then the primary key; see
+    /// [`Reader::order_fields`] and [`Reader::cursor`]), field-keyed.
+    /// Counts ignore it, as they do `limit` and `offset`.
+    pub after: Option<Map<String, Value>>,
     pub required: Vec<Required>,
     /// An extra condition already in column terms (a parent link, a scope).
     pub extra: Option<Condition>,
@@ -205,13 +211,30 @@ impl<'a> Reader<'a> {
     }
 
     /// ORDER BY the requested fields, then the primary key `ASC` unless the
-    /// last entry already is the primary key (gqlize's tiebreaker).
+    /// last entry already is the primary key (gqlize's tiebreaker), as
+    /// `(column, descending)`.
     pub fn order(
         &self,
         m: &Model,
         order: &[(String, bool)],
     ) -> Result<Vec<(String, bool)>, OrmError> {
-        let mut out = Vec::new();
+        Ok(self
+            .order_fields(m, order)?
+            .into_iter()
+            .map(|(f, desc)| (m.field(&f).expect("ordered field").column.clone(), desc))
+            .collect())
+    }
+
+    /// [`Self::order`] in field terms: the fields (an exposed method's
+    /// `orderBy` expanded) and the primary key tiebreaker, as
+    /// `(field, descending)`. A keyset cursor ([`ListQuery::after`]) holds a
+    /// value for each.
+    pub fn order_fields(
+        &self,
+        m: &Model,
+        order: &[(String, bool)],
+    ) -> Result<Vec<(String, bool)>, OrmError> {
+        let mut out: Vec<(String, bool)> = Vec::new();
         for (field, desc) in expand_order(m, order) {
             let f = m
                 .field(&field)
@@ -222,22 +245,104 @@ impl<'a> Reader<'a> {
                     m.name
                 )));
             }
-            out.push((f.column.clone(), desc));
+            out.push((f.name.clone(), desc));
         }
         if m.primary_keys.len() > 1 {
             for k in &m.primary_keys {
-                let c = &m.field(k).expect("pk field").column;
-                if !out.iter().any(|(x, _)| x == c) {
-                    out.push((c.clone(), false));
+                if !out.iter().any(|(x, _)| x == k) {
+                    out.push((k.clone(), false));
                 }
             }
             return Ok(out);
         }
-        let pk = &m.field(&m.primary_key).expect("pk field").column;
-        if out.last().is_none_or(|(c, _)| c != pk) {
-            out.push((pk.clone(), false));
+        if out.last().is_none_or(|(f, _)| *f != m.primary_key) {
+            out.push((m.primary_key.clone(), false));
         }
         Ok(out)
+    }
+
+    /// The keyset cursor of `row` in a list of `model` ordered by `order`:
+    /// the row's value for every field of [`Self::order_fields`], for the
+    /// next page's [`ListQuery::after`].
+    pub fn cursor(
+        &self,
+        model: &str,
+        order: &[(String, bool)],
+        row: &Row,
+    ) -> Result<Map<String, Value>, OrmError> {
+        let m = self.model(model)?;
+        self.order_fields(m, order)?
+            .into_iter()
+            .map(|(f, _)| {
+                let v = row
+                    .get(&f)
+                    .cloned()
+                    .ok_or_else(|| OrmError::msg(format!("keyset cursor: the row has no `{f}`")))?;
+                Ok((f, v))
+            })
+            .collect()
+    }
+
+    /// [`ListQuery::after`] as a portable `where`: rows after the cursor in
+    /// `order` (`a > x OR (a = x AND b > y) OR ...`, `<` for a descending
+    /// field). Every ordered field needs a value, and a non-null one (where
+    /// a null sorts differs between databases).
+    pub fn keyset_where(
+        &self,
+        m: &Model,
+        order: &[(String, bool)],
+        after: &Map<String, Value>,
+    ) -> Result<Value, OrmError> {
+        let fields = self.order_fields(m, order)?;
+        let mut values = Vec::with_capacity(fields.len());
+        for (f, _) in &fields {
+            match after.get(f) {
+                None => {
+                    return Err(OrmError::msg(format!(
+                        "keyset paging on `{}`: `after` has no value for `{f}` (it needs one for every ordered field and the primary key)",
+                        m.name
+                    )))
+                }
+                Some(Value::Null) => {
+                    return Err(OrmError::msg(format!(
+                        "keyset paging on `{}`: `after.{f}` is null; sort by fields that are never null",
+                        m.name
+                    )))
+                }
+                Some(v) => values.push(v.clone()),
+            }
+        }
+        if let Some(extra) = after.keys().find(|k| !fields.iter().any(|(f, _)| f == *k)) {
+            return Err(OrmError::msg(format!(
+                "keyset paging on `{}`: `after.{extra}` is not an ordered field",
+                m.name
+            )));
+        }
+        let mut any = Vec::with_capacity(fields.len());
+        for i in 0..fields.len() {
+            let mut all: Vec<Value> = (0..i)
+                .map(|j| serde_json::json!({ fields[j].0.clone(): { "eq": values[j] } }))
+                .collect();
+            let op = if fields[i].1 { "lt" } else { "gt" };
+            all.push(serde_json::json!({ fields[i].0.clone(): { op: values[i] } }));
+            any.push(serde_json::json!({ "and": all }));
+        }
+        Ok(serde_json::json!({ "or": any }))
+    }
+
+    /// The list's condition with its keyset cursor ANDed in.
+    fn with_keyset(
+        &self,
+        m: &Model,
+        q: &ListQuery,
+        condition: Condition,
+    ) -> Result<Condition, OrmError> {
+        let Some(after) = &q.after else {
+            return Ok(condition);
+        };
+        let w = self.keyset_where(m, &q.order, after)?;
+        let cx = FilterCtx::new(self.backend, Some(self.registry));
+        Ok(condition.add(filter::condition(&cx, m, Some(&w))?))
     }
 
     /// Sequelize `beforeFind` hooks: they see `{where, limit, offset}` and
@@ -322,6 +427,7 @@ impl<'a> Reader<'a> {
             q.order,
             q.limit,
             q.offset,
+            q.after,
             format!("{:?}", q.required),
             format!("{:?}", q.extra),
             format!("{:?}", q.deleted),
@@ -381,6 +487,7 @@ impl<'a> Reader<'a> {
             q.extra.as_ref(),
             q.deleted,
         )?;
+        let condition = self.with_keyset(m, q, condition)?;
         let find = Find {
             condition,
             order: self.order(m, &q.order)?,
@@ -577,6 +684,7 @@ impl<'a> Reader<'a> {
             q.extra.as_ref(),
             q.deleted,
         )?;
+        let condition = self.with_keyset(rm, q, condition)?;
         let order = self.order(rm, &q.order)?;
         let mut sub = Query::select();
         for a in attributes {
