@@ -41,6 +41,11 @@ pub struct FieldMeta {
     /// The column's own deprecation (`define[field].deprecated`; the
     /// definition's `deprecations.fields` map wins over it).
     pub deprecated: Option<String>,
+    /// The side table ([`Model::sides`]) the field lives in: a flattened
+    /// field `reports.category` has `side: Some("reports")` and its column
+    /// is the side's own (`category`). `None`: a column of the model's own
+    /// table.
+    pub side: Option<String>,
 }
 
 /// One relationship, resolved (gqlize's `Association`).
@@ -167,6 +172,9 @@ pub struct Model {
     pub entity: Option<crate::entity::EntityHandle>,
     /// Implementations of the definition's class and instance methods.
     pub methods: Methods,
+    /// Flattened 1:1 extension side tables, by name ([`crate::side`]):
+    /// their fields are in [`Self::fields`] as `<side>.<field>`.
+    pub sides: IndexMap<String, crate::side::SideTable>,
 }
 
 /// What a method implementation is called with.
@@ -634,12 +642,20 @@ impl Registry {
                     .insert(rel.name.clone(), assoc);
             }
         }
+        // side tables, after the foreign keys (their fields come last)
+        for m in models.values_mut() {
+            let sides = m.definition.options.sides.clone();
+            for (name, def) in &sides {
+                crate::side::attach(m, crate::side::SideTable::from_definition(name, def))?;
+            }
+        }
         let mut registry = Registry {
             models,
             cache: None,
             plugins: Default::default(),
             write_hooks: Default::default(),
         };
+        crate::side::validate(&registry)?;
         registry.attach_tables();
         Ok(registry)
     }
@@ -724,6 +740,7 @@ fn base_model(def: Definition) -> Model {
                 ddl_not_null: true,
                 unique: false,
                 deprecated: None,
+                side: None,
             },
         );
     }
@@ -775,6 +792,7 @@ fn base_model(def: Definition) -> Model {
             ddl_not_null: true,
             unique: false,
             deprecated: None,
+            side: None,
         });
         f.auto_populated = true;
     }
@@ -798,10 +816,11 @@ fn base_model(def: Definition) -> Model {
         associations: IndexMap::new(),
         entity: None,
         methods: Methods::default(),
+        sides: IndexMap::new(),
     }
 }
 
-fn field_meta(name: &str, f: &FieldDefinition) -> FieldMeta {
+pub(crate) fn field_meta(name: &str, f: &FieldDefinition) -> FieldMeta {
     FieldMeta {
         name: name.into(),
         column: f.field.clone().unwrap_or_else(|| name.into()),
@@ -821,6 +840,7 @@ fn field_meta(name: &str, f: &FieldDefinition) -> FieldMeta {
         ddl_not_null: f.allow_null == Some(false),
         unique: matches!(&f.unique, Some(v) if v.as_bool() != Some(false) && !v.is_null()),
         deprecated: f.deprecated.clone(),
+        side: None,
     }
 }
 
@@ -842,6 +862,7 @@ fn timestamp(name: &str) -> FieldMeta {
         ddl_not_null: true,
         unique: false,
         deprecated: None,
+        side: None,
     }
 }
 
@@ -908,6 +929,7 @@ fn add_foreign_key(
                     ddl_not_null: false,
                     unique: false,
                     deprecated: None,
+                    side: None,
                 },
             );
         }

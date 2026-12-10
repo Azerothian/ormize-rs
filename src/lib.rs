@@ -40,6 +40,7 @@ pub mod plugin;
 pub mod read;
 pub mod rls;
 pub mod scope;
+pub mod side;
 pub mod table;
 pub mod write;
 
@@ -55,6 +56,12 @@ pub use permission::FORBIDDEN_FIELD;
 /// `options.version`). Its extensions carry `model`, `key` (the primary key
 /// value), `version` (the row's version now) and `expected`.
 pub const STALE: &str = "STALE";
+
+/// [`OrmError::code`] of a filter, sort, keyset cursor or write input that
+/// names a field of a side table ([`side`]) the request does not include
+/// ([`permission::Permission::side`], [`read::ListQuery::sides`]): refused,
+/// never silently dropped. Its extensions carry `model`, `side` and `field`.
+pub const SIDE_NOT_INCLUDED: &str = "SIDE_NOT_INCLUDED";
 
 /// An error from the model layer: a message, as gqlize/ormize report them,
 /// and optional structured details (gqlize's GraphQL `extensions`).

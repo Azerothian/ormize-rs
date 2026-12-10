@@ -30,6 +30,12 @@ pub struct Find {
     pub order: Vec<(String, bool)>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    /// The side tables ([`crate::side`]) read with the rows: `None` is every
+    /// side, `Some(list)` only those. A side read comes back as its
+    /// `<side>.<column>` columns; one not read is absent.
+    pub sides: Option<Vec<String>>,
+    /// Sides the condition names (joined under their names, read or not).
+    pub joins: Vec<String>,
 }
 
 impl Default for Find {
@@ -39,6 +45,8 @@ impl Default for Find {
             order: Vec::new(),
             limit: None,
             offset: None,
+            sides: None,
+            joins: Vec::new(),
         }
     }
 }
@@ -54,6 +62,17 @@ pub trait DynEntity: Send + Sync {
         q: Find,
     ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, OrmError>>;
     fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>>;
+    /// [`Self::count`] with the side tables ([`crate::side`]) the condition
+    /// names joined under their names.
+    fn count_sides<'a>(
+        &'a self,
+        db: Db<'a>,
+        condition: Condition,
+        sides: Vec<String>,
+    ) -> BoxFut<'a, Result<u64, OrmError>> {
+        let _ = sides;
+        self.count(db, condition)
+    }
     /// The table's columns and the types to decode them as (a raw result,
     /// such as an eager find's JOIN, is decoded with them).
     fn columns(&self) -> Vec<crate::adapter::ColumnSpec>;
@@ -99,7 +118,6 @@ pub fn cond(e: impl IntoCondition) -> Condition {
     e.into_condition()
 }
 
-/// A shareable handle to an entity's operations.
 /// A shareable handle to an entity's operations.
 #[derive(Clone)]
 pub struct EntityHandle(pub Arc<dyn DynEntity>);

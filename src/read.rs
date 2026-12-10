@@ -4,7 +4,7 @@
 
 use indexmap::IndexMap;
 use sea_query::Condition;
-use sea_query::{Alias, Expr, ExprTrait, Func, Query, SimpleExpr};
+use sea_query::{Alias, Expr, ExprTrait, Func, IntoColumnRef, Query, SimpleExpr};
 
 use crate::adapter::{Backend, ColumnSpec, Stmt};
 use serde_json::{Map, Value};
@@ -100,6 +100,12 @@ pub struct ListQuery {
     /// Skip `beforeCount` / `afterCount` (a window count that rides on a
     /// find, not a count query of its own).
     pub no_count_hooks: bool,
+    /// The model's side tables ([`crate::side`]) to read, narrowing what
+    /// the reader's permission includes ([`crate::permission::Permission::side`]):
+    /// `None` is every included side. A field of a side left out is absent
+    /// from the rows, and naming one is refused
+    /// ([`crate::SIDE_NOT_INCLUDED`]).
+    pub sides: Option<Vec<String>>,
 }
 
 /// How a read treats soft-deleted rows (gqlize `GQLTDeletedFilter`).
@@ -131,6 +137,11 @@ pub struct Reader<'a> {
     /// ([`crate::permission::FORBIDDEN_FIELD`]) before it runs. Filters that
     /// are not the client's go in `scope_where` (or `extra`).
     pub permission: Option<std::sync::Arc<dyn crate::permission::Permission>>,
+    /// Which side tables ([`crate::side`]) this reader includes, when it has
+    /// no [`Self::permission`]: only [`crate::permission::Permission::side`]
+    /// is asked (a writer's reads, which include what the request's scope
+    /// does without refusing its denied fields).
+    pub side_gate: Option<std::sync::Arc<dyn crate::permission::Permission>>,
 }
 
 impl<'a> Reader<'a> {
@@ -143,11 +154,85 @@ impl<'a> Reader<'a> {
             rls_identity: None,
             queries: None,
             permission: None,
+            side_gate: None,
         }
+    }
+
+    /// Whether this reader's permission includes side `side` of `m`.
+    pub fn side_allowed(&self, m: &Model, side: &str) -> bool {
+        crate::permission::Gates(self.permission.as_deref().or(self.side_gate.as_deref()))
+            .side(&m.name, side)
+    }
+
+    /// The sides of `m` a read includes: those the permission includes,
+    /// narrowed by `narrowed` ([`ListQuery::sides`]).
+    pub fn included_sides(
+        &self,
+        m: &Model,
+        narrowed: Option<&Vec<String>>,
+    ) -> Result<Vec<String>, OrmError> {
+        if let Some(n) = narrowed {
+            if let Some(unknown) = n.iter().find(|s| !m.sides.contains_key(*s)) {
+                return Err(OrmError::msg(format!(
+                    "`{}` has no side table `{unknown}`",
+                    m.name
+                )));
+            }
+        }
+        Ok(m.sides
+            .keys()
+            .filter(|s| self.side_allowed(m, s))
+            .filter(|s| narrowed.is_none_or(|n| n.contains(s)))
+            .cloned()
+            .collect())
+    }
+
+    /// Refuse a read naming a field of a side it does not include
+    /// ([`crate::SIDE_NOT_INCLUDED`]): in the client's filter, order and
+    /// keyset cursor, and required relationships' filters.
+    fn check_sides(&self, m: &Model, q: &ListQuery) -> Result<(), OrmError> {
+        if !self.registry.models.values().any(|x| !x.sides.is_empty()) {
+            return Ok(());
+        }
+        let root = self.included_sides(m, q.sides.as_ref())?;
+        let included = |x: &Model, s: &str| {
+            if x.name == m.name {
+                root.iter().any(|r| r == s)
+            } else {
+                self.side_allowed(x, s)
+            }
+        };
+        if let Some(w) = &q.where_ {
+            crate::side::check_where(self.registry, &included, &m.name, w)?;
+        }
+        crate::side::check_order(m, &included, &q.order)?;
+        for k in q.after.iter().flat_map(|a| a.keys()) {
+            crate::side::check_field(m, &included, k)?;
+        }
+        self.check_required_sides(&included, m, &q.required)
+    }
+
+    fn check_required_sides(
+        &self,
+        included: &dyn crate::side::Included,
+        m: &Model,
+        required: &[Required],
+    ) -> Result<(), OrmError> {
+        for r in required {
+            let Some(a) = m.associations.get(&r.relationship) else {
+                continue;
+            };
+            if let Some(w) = &r.where_ {
+                crate::side::check_where(self.registry, included, &a.target, w)?;
+            }
+            self.check_required_sides(included, self.model(&a.target)?, &r.nested)?;
+        }
+        Ok(())
     }
 
     /// Refuse a read naming a field the reader's permission denies.
     fn check_fields(&self, m: &Model, q: &ListQuery) -> Result<(), OrmError> {
+        self.check_sides(m, q)?;
         let Some(p) = &self.permission else {
             return Ok(());
         };
@@ -284,7 +369,21 @@ impl<'a> Reader<'a> {
         deleted: Deleted,
     ) -> Result<Condition, OrmError> {
         let cx = FilterCtx::new(self.backend, Some(self.registry));
-        let mut c = Condition::all().add(filter::condition(&cx, m, where_)?);
+        self.condition_in(&cx, m, where_, required, extra, deleted)
+    }
+
+    /// [`Self::condition_deleted`] in `cx` (a joined read's, whose side
+    /// fields read through the sides' joins).
+    fn condition_in(
+        &self,
+        cx: &FilterCtx,
+        m: &Model,
+        where_: Option<&Value>,
+        required: &[Required],
+        extra: Option<&Condition>,
+        deleted: Deleted,
+    ) -> Result<Condition, OrmError> {
+        let mut c = Condition::all().add(filter::condition(cx, m, where_)?);
         if m.soft_deletes() {
             if let Some(f) = m.field("deletedAt") {
                 let d = Expr::col(Alias::new(&f.column));
@@ -336,7 +435,15 @@ impl<'a> Reader<'a> {
         Ok(self
             .order_fields(m, order)?
             .into_iter()
-            .map(|(f, desc)| (m.field(&f).expect("ordered field").column.clone(), desc))
+            .map(|(f, desc)| {
+                let f = m.field(&f).expect("ordered field");
+                let column = match &f.side {
+                    // a side column as a joined read names it
+                    Some(s) => format!("{s}.{}", f.column),
+                    None => f.column.clone(),
+                };
+                (column, desc)
+            })
             .collect())
     }
 
@@ -451,13 +558,30 @@ impl<'a> Reader<'a> {
         m: &Model,
         q: &ListQuery,
         condition: Condition,
+        joined: &mut Vec<String>,
     ) -> Result<Condition, OrmError> {
         let Some(after) = &q.after else {
             return Ok(condition);
         };
         let w = self.keyset_where(m, &q.order, after)?;
-        let cx = FilterCtx::new(self.backend, Some(self.registry));
-        Ok(condition.add(filter::condition(&cx, m, Some(&w))?))
+        let cx = self.top_cx(m);
+        let c = condition.add(filter::condition(&cx, m, Some(&w))?);
+        for s in cx.joined_sides() {
+            if !joined.contains(&s) {
+                joined.push(s);
+            }
+        }
+        Ok(c)
+    }
+
+    /// A context for a top-level read of `m` (its sides joined, when it has
+    /// any).
+    fn top_cx(&self, m: &Model) -> FilterCtx<'a> {
+        if m.sides.is_empty() {
+            FilterCtx::new(self.backend, Some(self.registry))
+        } else {
+            FilterCtx::joined(self.backend, Some(self.registry))
+        }
     }
 
     /// Sequelize `beforeFind` hooks: they see `{where, limit, offset}` and
@@ -535,7 +659,7 @@ impl<'a> Reader<'a> {
             operation
         };
         let ttl = cache.admits(m, admitted_as)?;
-        let shape = serde_json::json!([
+        let mut shape = serde_json::json!([
             operation,
             m.name,
             q.where_,
@@ -552,8 +676,15 @@ impl<'a> Reader<'a> {
             q.no_count_hooks,
             self.vary,
             rls,
-        ])
-        .to_string();
+        ]);
+        if !m.sides.is_empty() {
+            // the sides read are part of the read
+            let sides = self.included_sides(m, q.sides.as_ref()).ok()?;
+            if let Value::Array(a) = &mut shape {
+                a.push(serde_json::json!(sides));
+            }
+        }
+        let shape = shape.to_string();
         Some((cache, ttl, shape))
     }
 
@@ -600,14 +731,29 @@ impl<'a> Reader<'a> {
         self.sent();
         let where_ = Self::full_where(q.where_.as_ref(), q.scope_where.as_ref());
         let required = self.scoped_required(q)?;
-        let condition =
-            self.condition_deleted(m, where_.as_ref(), &required, q.extra.as_ref(), q.deleted)?;
-        let condition = self.with_keyset(m, q, condition)?;
+        let cx = self.top_cx(m);
+        let condition = self.condition_in(
+            &cx,
+            m,
+            where_.as_ref(),
+            &required,
+            q.extra.as_ref(),
+            q.deleted,
+        )?;
+        let mut joins = cx.joined_sides();
+        let condition = self.with_keyset(m, q, condition, &mut joins)?;
+        let sides = if m.sides.is_empty() {
+            None
+        } else {
+            Some(self.included_sides(m, q.sides.as_ref())?)
+        };
         let find = Find {
             condition,
             order: self.order(m, &q.order)?,
             limit: q.limit,
             offset: q.offset,
+            sides,
+            joins,
         };
         let rows = self.entity(m)?.find(db, find).await?;
         Ok(rows
@@ -650,9 +796,22 @@ impl<'a> Reader<'a> {
         }
         let where_ = Self::full_where(where_.as_ref(), q.scope_where.as_ref());
         let required = self.scoped_required(q)?;
-        let condition =
-            self.condition_deleted(m, where_.as_ref(), &required, q.extra.as_ref(), q.deleted)?;
-        let n = self.entity(m)?.count(db, condition).await?;
+        let cx = self.top_cx(m);
+        let condition = self.condition_in(
+            &cx,
+            m,
+            where_.as_ref(),
+            &required,
+            q.extra.as_ref(),
+            q.deleted,
+        )?;
+        let joined = cx.joined_sides();
+        let n = if joined.is_empty() {
+            self.entity(m)?.count(db, condition).await?
+        } else {
+            // only the sides the condition names are joined
+            self.entity(m)?.count_sides(db, condition, joined).await?
+        };
         if hooks && m.methods.hooks.contains_key("afterCount") {
             let mut v = Value::from(n);
             m.run_hooks(&["afterCount"], &mut v)?;
@@ -686,8 +845,18 @@ impl<'a> Reader<'a> {
         }
         let where_ = Self::full_where(where_.as_ref(), q.scope_where.as_ref());
         let required = self.scoped_required(q)?;
-        let condition =
-            self.condition_deleted(m, where_.as_ref(), &required, q.extra.as_ref(), q.deleted)?;
+        let cx = self.top_cx(m);
+        let condition = self.condition_in(
+            &cx,
+            m,
+            where_.as_ref(),
+            &required,
+            q.extra.as_ref(),
+            q.deleted,
+        )?;
+        for j in joins {
+            self.check_join_sides(m, j)?;
+        }
         let rows = self.join_rows(m, joins)?;
         let total: SimpleExpr = Func::coalesce([
             SimpleExpr::from(Func::sum(rows)),
@@ -699,11 +868,10 @@ impl<'a> Reader<'a> {
             Backend::MySql => total.cast_as(Alias::new("SIGNED")),
             _ => total,
         };
-        let select = Query::select()
-            .expr_as(total, Alias::new("n"))
-            .from(m.table_name())
-            .cond_where(condition)
-            .to_owned();
+        let mut select = Query::select();
+        select.expr_as(total, Alias::new("n")).from(m.table_name());
+        self.join_sides(&mut select, m, &cx.joined_sides())?;
+        select.cond_where(condition);
         self.sent();
         let n = crate::adapter::query_u64(db, self.backend.build(&select)).await?;
         if hooks && m.methods.hooks.contains_key("afterCount") {
@@ -781,6 +949,66 @@ impl<'a> Reader<'a> {
         Ok(product)
     }
 
+    /// LEFT JOIN `m`'s sides `names` under their names onto a statement
+    /// reading `m`'s table unaliased.
+    fn join_sides(
+        &self,
+        select: &mut sea_query::SelectStatement,
+        m: &Model,
+        names: &[String],
+    ) -> Result<(), OrmError> {
+        for n in names {
+            let side = m
+                .sides
+                .get(n)
+                .ok_or_else(|| OrmError::msg(format!("`{}` has no side table `{n}`", m.name)))?;
+            side.join()
+                .join(select, n, Expr::col(m.column_name(&side.owner_key)));
+        }
+        Ok(())
+    }
+
+    /// Refuse a counted join's filter naming a side its target excludes.
+    fn check_join_sides(&self, parent: &Model, j: &JoinCount) -> Result<(), OrmError> {
+        let Some(a) = parent.associations.get(&j.rel) else {
+            return Ok(());
+        };
+        let target = self.model(&a.target)?;
+        if let Some(w) = &j.where_ {
+            let included = |x: &Model, s: &str| self.side_allowed(x, s);
+            crate::side::check_where(self.registry, &included, &target.name, w)?;
+        }
+        for c in &j.children {
+            self.check_join_sides(target, c)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse an eager include's filter naming a side its target excludes.
+    fn check_include_sides(&self, parent: &Model, inc: &EagerInclude) -> Result<(), OrmError> {
+        let Some(a) = parent.associations.get(&inc.rel) else {
+            return Ok(());
+        };
+        let target = self.model(&a.target)?;
+        if let Some(w) = &inc.where_ {
+            let included = |x: &Model, s: &str| self.side_allowed(x, s);
+            crate::side::check_where(self.registry, &included, &target.name, w)?;
+        }
+        for c in &inc.children {
+            self.check_include_sides(target, c)?;
+        }
+        Ok(())
+    }
+
+    /// The sides of an include's target an eager find reads.
+    fn include_sides(&self, m: &Model) -> Vec<String> {
+        m.sides
+            .keys()
+            .filter(|s| self.side_allowed(m, s))
+            .cloned()
+            .collect()
+    }
+
     /// Sequelize's eager find, as gqlize issues it: the root rows (the
     /// query `q`, narrowed to `attributes`, with the window count) as a
     /// subquery, every include LEFT (or INNER) JOINed with all its columns
@@ -798,19 +1026,71 @@ impl<'a> Reader<'a> {
     ) -> Result<Vec<EagerRow>, OrmError> {
         let rm = self.model(root)?;
         self.check_fields(rm, q)?;
+        for inc in includes {
+            self.check_include_sides(rm, inc)?;
+        }
         let ralias = Alias::new(&rm.name);
         let where_ = Self::full_where(q.where_.as_ref(), q.scope_where.as_ref());
         let required = self.scoped_required(q)?;
-        let condition =
-            self.condition_deleted(rm, where_.as_ref(), &required, q.extra.as_ref(), q.deleted)?;
-        let condition = self.with_keyset(rm, q, condition)?;
+        let cx = self.top_cx(rm);
+        let condition = self.condition_in(
+            &cx,
+            rm,
+            where_.as_ref(),
+            &required,
+            q.extra.as_ref(),
+            q.deleted,
+        )?;
+        let mut joined = cx.joined_sides();
+        let condition = self.with_keyset(rm, q, condition, &mut joined)?;
         let order = self.order(rm, &q.order)?;
         let mut sub = Query::select();
+        // the side columns (`<side>.<column>`) the root subquery selects
+        let mut side_cols: Vec<String> = Vec::new();
+        let root_sides = if rm.sides.is_empty() {
+            Vec::new()
+        } else {
+            self.included_sides(rm, q.sides.as_ref())?
+        };
         for a in attributes {
             let f = rm
                 .field(a)
                 .ok_or_else(|| OrmError::msg(format!("`{}` has no field `{a}`", rm.name)))?;
-            sub.column(Alias::new(&f.column));
+            match &f.side {
+                None => {
+                    sub.column(Alias::new(&f.column));
+                }
+                Some(s) => {
+                    if !root_sides.contains(s) {
+                        continue;
+                    }
+                    let c = format!("{s}.{}", f.column);
+                    if !side_cols.contains(&c) {
+                        sub.expr_as(Expr::col((Alias::new(s), Alias::new(&c))), Alias::new(&c));
+                        side_cols.push(c);
+                    }
+                    if !joined.contains(s) {
+                        joined.push(s.clone());
+                    }
+                }
+            }
+        }
+        for (c, _) in &order {
+            let side = rm.fields.values().find_map(|f| {
+                f.side
+                    .as_ref()
+                    .filter(|s| *c == format!("{s}.{}", f.column))
+                    .cloned()
+            });
+            if let Some(s) = side {
+                if !side_cols.contains(c) {
+                    sub.expr_as(Expr::col((Alias::new(&s), Alias::new(c))), Alias::new(c));
+                    side_cols.push(c.clone());
+                }
+                if !joined.contains(&s) {
+                    joined.push(s);
+                }
+            }
         }
         match self.backend {
             Backend::Sqlite => {
@@ -822,12 +1102,19 @@ impl<'a> Reader<'a> {
             _ => {}
         }
         sub.from(rm.table_name());
+        self.join_sides(&mut sub, rm, &joined)?;
         if !condition.is_empty() {
             sub.cond_where(condition);
         }
         for (c, desc) in &order {
+            let by: sea_query::ColumnRef = if side_cols.contains(c) {
+                let s = c.split_once('.').map(|(s, _)| s).unwrap_or(c);
+                (Alias::new(s), Alias::new(c)).into_column_ref()
+            } else {
+                Alias::new(c).into_column_ref()
+            };
             sub.order_by(
-                Alias::new(c),
+                by,
                 if *desc {
                     sea_query::Order::Desc
                 } else {
@@ -878,7 +1165,10 @@ impl<'a> Reader<'a> {
         let mut specs = vec![pk_spec];
         let mut spans = Vec::with_capacity(paths.len());
         for (path, m) in &paths {
-            let cols = self.entity(m)?.columns();
+            let mut cols = self.entity(m)?.columns();
+            for s in self.include_sides(m) {
+                cols.extend(m.sides[&s].join().specs());
+            }
             let prefix = format!("{}.", path.replace("->", "."));
             let start = specs.len();
             let pk = m.field(&m.primary_key).map(|f| f.column.clone());
@@ -995,7 +1285,23 @@ impl<'a> Reader<'a> {
             };
             select.join_as(join, target.table_name(), Alias::new(&path), on);
             let dotted = path.replace("->", ".");
-            for f in target.fields.values() {
+            // the target's sides, under `<path>.<side>`
+            for s in self.include_sides(target) {
+                let side = target.sides[&s].join();
+                let alias = format!("{path}.{s}");
+                side.join(
+                    select,
+                    &alias,
+                    Expr::col((Alias::new(&path), Alias::new(&side.owner_key))),
+                );
+                for spec in side.specs() {
+                    select.expr_as(
+                        Expr::col((Alias::new(&alias), Alias::new(&spec.name))),
+                        Alias::new(format!("{dotted}.{}", spec.name)),
+                    );
+                }
+            }
+            for f in target.fields.values().filter(|f| f.side.is_none()) {
                 let c = Expr::col((Alias::new(&path), Alias::new(&f.column)));
                 // a geometry column as its GeoJSON (decoded as `columns()`
                 // types it: JSON)
@@ -1265,7 +1571,14 @@ fn value_expr(value: &Value) -> sea_query::SimpleExpr {
 pub fn to_fields(m: &Model, mut row: Map<String, Value>, backend: Backend) -> Row {
     let mut out = Row::new();
     for f in m.fields.values() {
-        let v = row.remove(&f.column).unwrap_or(Value::Null);
+        let v = match &f.side {
+            None => row.remove(&f.column).unwrap_or(Value::Null),
+            // a side the read did not include: absent, not null
+            Some(s) => match row.remove(&format!("{s}.{}", f.column)) {
+                Some(v) => v,
+                None => continue,
+            },
+        };
         out.insert(
             f.name.clone(),
             crate::convert::driver_value(backend, &f.data_type.name, v),
@@ -1274,11 +1587,12 @@ pub fn to_fields(m: &Model, mut row: Map<String, Value>, backend: Backend) -> Ro
     out
 }
 
-/// A field-keyed row → a column-keyed row (for writes).
+/// A field-keyed row → a column-keyed row of the model's own table (for
+/// writes; side table fields are left out, [`crate::side`] writes them).
 pub fn to_columns(m: &Model, row: &Row) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in row {
-        if let Some(f) = m.field(k) {
+        if let Some(f) = m.field(k).filter(|f| f.side.is_none()) {
             out.insert(f.column.clone(), v.clone());
         }
     }
