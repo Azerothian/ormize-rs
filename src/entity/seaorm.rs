@@ -513,6 +513,13 @@ impl<E: EntityTrait> ModelBuilder<E> {
         self
     }
 
+    /// An async write hook inside each of this model's row writes'
+    /// transactions ([`crate::hook`]).
+    pub fn write_hook(mut self, hook: Arc<dyn crate::hook::WriteHook>) -> Self {
+        self.methods.write_hooks.push(hook);
+        self
+    }
+
     /// Override a field (gqlize `override.<field>`): its GraphQL type
     /// (`"String"`), description, and optional `output` / `input` closures.
     pub fn override_field(
@@ -893,6 +900,7 @@ pub struct Models {
     extensions: crate::extend::ModelExtensions,
     writable_foreign_keys: bool,
     global_hooks: Vec<(String, GlobalHookFn)>,
+    write_hooks: crate::hook::WriteHooks,
     cache: Option<Arc<crate::cache::ReadCache>>,
     plugins: crate::plugin::Plugins,
 }
@@ -934,6 +942,13 @@ impl Models {
         F: Fn(&str, &mut Value) -> Result<(), crate::OrmError> + Send + Sync + 'static,
     {
         self.global_hooks.push((name.to_string(), Arc::new(f)));
+        self
+    }
+
+    /// An async write hook for every model, inside each row write's
+    /// transaction ([`crate::hook`]).
+    pub fn write_hook(mut self, hook: Arc<dyn crate::hook::WriteHook>) -> Self {
+        self.write_hooks.push(hook);
         self
     }
 
@@ -1166,6 +1181,7 @@ impl Models {
             models,
             cache: self.cache.clone(),
             plugins: self.plugins.clone(),
+            write_hooks: self.write_hooks.clone(),
         };
         registry.attach_tables();
         if !self.extensions.is_empty() {

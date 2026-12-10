@@ -227,6 +227,9 @@ pub struct Methods {
     /// An exposed method's `input`: reshapes a root list's query when the
     /// method is selected (after `definition.before`).
     pub inputs: IndexMap<String, MethodInputFn>,
+    /// Async hooks around each row write of the model, inside its
+    /// transaction ([`crate::hook`]); after the registry's.
+    pub write_hooks: crate::hook::WriteHooks,
 }
 
 /// What an exposed method's `input` is called with: the query's
@@ -416,6 +419,7 @@ impl std::fmt::Debug for Methods {
                 &self.override_input.keys().collect::<Vec<_>>(),
             )
             .field("after", &self.after.is_some())
+            .field("write_hooks", &self.write_hooks)
             .finish()
     }
 }
@@ -460,6 +464,9 @@ pub struct Registry {
     pub cache: Option<std::sync::Arc<crate::cache::ReadCache>>,
     /// The host's plugins ([`crate::plugin`]).
     pub plugins: crate::plugin::Plugins,
+    /// Async hooks around every model's row writes, inside their
+    /// transaction ([`crate::hook`]); before each model's own.
+    pub write_hooks: crate::hook::WriteHooks,
 }
 
 /// A problem in the definitions.
@@ -604,6 +611,7 @@ impl Registry {
             models,
             cache: None,
             plugins: Default::default(),
+            write_hooks: Default::default(),
         };
         registry.attach_tables();
         Ok(registry)

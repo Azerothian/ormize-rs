@@ -13,6 +13,7 @@ use crate::csv::upload::{in_file, resolve_tokens};
 use crate::csv::{CsvError, CsvOperation, ImportFile, ImportPlan, RowArgs};
 use crate::definition::RelationshipKind;
 use crate::entity::{Db, DynEntity, Find};
+use crate::hook::{self, AfterWrite, BeforeWrite, WriteOp};
 use crate::model::Event;
 use crate::model::{Association, Model, Registry};
 use crate::permission::{Scope, ScopeOperation};
@@ -743,8 +744,34 @@ impl<'a> Writer<'a> {
     /// `UPDATE <m> SET <values> [, updatedAt = now] WHERE pk IN (rows)`:
     /// the number of rows the database says it changed. Fewer than asked
     /// means the database refused some (Postgres row-level security, a
-    /// trigger) though ormize's own scope let them through.
+    /// trigger) though ormize's own scope let them through. With write
+    /// hooks, row by row ([`Self::update_one`]).
     async fn update_rows(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        rows: &[&Row],
+        values: Map<String, Value>,
+        op: WriteOp,
+    ) -> Result<u64, OrmError> {
+        if !hook::any(self.registry, m) {
+            return self.update_rows_raw(db, m, rows, values).await;
+        }
+        let mut n = 0;
+        for row in rows {
+            if self
+                .update_one(db, m, row, values.clone(), op)
+                .await?
+                .is_some()
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// [`Self::update_rows`] as one statement, without hooks.
+    async fn update_rows_raw(
         &self,
         db: Db<'_>,
         m: &Model,
@@ -768,16 +795,133 @@ impl<'a> Writer<'a> {
             .await
     }
 
-    /// One row's update: whether the database wrote it. A row it did not
-    /// write is reported as a row outside the scope is: left out.
-    async fn update_row(
+    /// One row's update, between the write hooks: the values written (the
+    /// hooks may have changed them), or `None` when the database did not
+    /// write the row. A row it did not write is reported as a row outside
+    /// the scope is: left out.
+    async fn update_one(
         &self,
         db: Db<'_>,
         m: &Model,
         row: &Row,
-        values: Map<String, Value>,
-    ) -> Result<bool, OrmError> {
-        Ok(self.update_rows(db, m, &[row], values).await? > 0)
+        mut values: Map<String, Value>,
+        op: WriteOp,
+    ) -> Result<Option<Map<String, Value>>, OrmError> {
+        let hooked = hook::any(self.registry, m);
+        let soft = op == WriteOp::Delete;
+        if hooked {
+            let context = self.context();
+            let mut w = BeforeWrite {
+                db,
+                registry: self.registry,
+                model: m,
+                op,
+                soft,
+                context: &context,
+                args: &self.args,
+                current: Some(row),
+                values: &mut values,
+            };
+            for h in hook::hooks_for(self.registry, m) {
+                h.before_write(&mut w).await?;
+            }
+            values.retain(|k, _| m.field(k).is_some());
+        }
+        if self.update_rows_raw(db, m, &[row], values.clone()).await? == 0 {
+            return Ok(None);
+        }
+        if hooked {
+            let after = self.fetch_row(db, m, row).await?;
+            self.after_write(db, m, op, soft, Some(row), after.as_ref())
+                .await?;
+        }
+        Ok(Some(values))
+    }
+
+    /// One row's `DELETE`, between the write hooks: whether the database
+    /// deleted it.
+    async fn delete_one(&self, db: Db<'_>, m: &Model, row: &Row) -> Result<bool, OrmError> {
+        let hooked = hook::any(self.registry, m);
+        if hooked {
+            let context = self.context();
+            let mut values = Map::new();
+            let mut w = BeforeWrite {
+                db,
+                registry: self.registry,
+                model: m,
+                op: WriteOp::Delete,
+                soft: false,
+                context: &context,
+                args: &self.args,
+                current: Some(row),
+                values: &mut values,
+            };
+            for h in hook::hooks_for(self.registry, m) {
+                h.before_write(&mut w).await?;
+            }
+        }
+        let deleted = self
+            .reader()
+            .entity(m)?
+            .delete(db, Self::pk_condition(m, &[row]))
+            .await?;
+        if deleted == 0 {
+            return Ok(false);
+        }
+        if hooked {
+            self.after_write(db, m, WriteOp::Delete, false, Some(row), None)
+                .await?;
+        }
+        Ok(true)
+    }
+
+    /// Run the after-write hooks.
+    async fn after_write(
+        &self,
+        db: Db<'_>,
+        m: &Model,
+        op: WriteOp,
+        soft: bool,
+        before: Option<&Row>,
+        after: Option<&Row>,
+    ) -> Result<(), OrmError> {
+        let context = self.context();
+        let w = AfterWrite {
+            db,
+            registry: self.registry,
+            model: m,
+            op,
+            soft,
+            context: &context,
+            args: &self.args,
+            before,
+            after,
+        };
+        for h in hook::hooks_for(self.registry, m) {
+            h.after_write(&w).await?;
+        }
+        Ok(())
+    }
+
+    /// A row as the database holds it now (by its key, soft-deleted or not;
+    /// no find hooks).
+    async fn fetch_row(&self, db: Db<'_>, m: &Model, row: &Row) -> Result<Option<Row>, OrmError> {
+        let found = self
+            .reader()
+            .entity(m)?
+            .find(
+                db,
+                Find {
+                    condition: Self::pk_condition(m, &[row]),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(found
+            .into_iter()
+            .next()
+            .map(|r| to_fields(m, r, self.backend)))
     }
 
     // ----- create (C) ----------------------------------------------------------
@@ -895,12 +1039,35 @@ impl<'a> Writer<'a> {
                 .filter(|(k, _)| m.field(k).is_some())
                 .collect();
         }
+        let write_hooked = hook::any(self.registry, m);
+        if write_hooked {
+            let context = self.context();
+            let mut w = BeforeWrite {
+                db,
+                registry: self.registry,
+                model: m,
+                op: WriteOp::Create,
+                soft: false,
+                context: &context,
+                args: &self.args,
+                current: None,
+                values: &mut values,
+            };
+            for h in hook::hooks_for(self.registry, m) {
+                h.before_write(&mut w).await?;
+            }
+            values.retain(|k, _| m.field(k).is_some());
+        }
         let inserted = self
             .reader()
             .entity(m)?
             .insert(db, to_columns(m, &values))
             .await?;
         let mut row = to_fields(m, inserted, self.backend);
+        if write_hooked {
+            self.after_write(db, m, WriteOp::Create, false, None, Some(&row))
+                .await?;
+        }
         if hooked {
             let mut inst = Value::Object(row);
             m.run_hooks(&["afterCreate", "afterSave"], &mut inst)?;
@@ -1027,11 +1194,14 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 let snapshot = row.clone();
-                if !self.update_row(db, m, &snapshot, changed.clone()).await? {
+                let Some(written) = self
+                    .update_one(db, m, &snapshot, changed, WriteOp::Update)
+                    .await?
+                else {
                     refused.push(i);
                     continue;
-                }
-                for (k, v) in changed {
+                };
+                for (k, v) in written {
                     row.insert(k, v);
                 }
                 if Self::has_timestamps(m) {
@@ -1057,11 +1227,14 @@ impl<'a> Writer<'a> {
             if !changed.is_empty() {
                 self.validate_not_null(m, &changed, false)?;
                 let snapshot = row.clone();
-                if !self.update_row(db, m, &snapshot, changed.clone()).await? {
+                let Some(written) = self
+                    .update_one(db, m, &snapshot, changed, WriteOp::Update)
+                    .await?
+                else {
                     refused.push(i);
                     continue;
-                }
-                for (k, v) in changed {
+                };
+                for (k, v) in written {
                     row.insert(k, v);
                 }
                 if Self::has_timestamps(m) {
@@ -1127,24 +1300,22 @@ impl<'a> Writer<'a> {
                 let n = now();
                 let mut values = Map::new();
                 values.insert("deletedAt".into(), Value::String(n.clone()));
-                if !self.update_row(db, m, &snapshot, values).await? {
+                let Some(written) = self
+                    .update_one(db, m, &snapshot, values, WriteOp::Delete)
+                    .await?
+                else {
                     refused.push(i);
                     continue;
+                };
+                for (k, v) in written {
+                    row.insert(k, v);
                 }
-                row.insert("deletedAt".into(), Value::String(n.clone()));
                 if Self::has_timestamps(m) {
                     row.insert("updatedAt".into(), Value::String(n));
                 }
-            } else {
-                let deleted = self
-                    .reader()
-                    .entity(m)?
-                    .delete(db, Self::pk_condition(m, &[&snapshot]))
-                    .await?;
-                if deleted == 0 {
-                    refused.push(i);
-                    continue;
-                }
+            } else if !self.delete_one(db, m, &snapshot).await? {
+                refused.push(i);
+                continue;
             }
             let mut inst = Value::Object(row.clone());
             m.run_hooks(&["afterDestroy"], &mut inst)?;
@@ -1197,11 +1368,16 @@ impl<'a> Writer<'a> {
             let snapshot = row.clone();
             let mut values = Map::new();
             values.insert("deletedAt".into(), Value::Null);
-            if !self.update_row(db, m, &snapshot, values).await? {
+            let Some(written) = self
+                .update_one(db, m, &snapshot, values, WriteOp::Restore)
+                .await?
+            else {
                 refused.push(i);
                 continue;
+            };
+            for (k, v) in written {
+                row.insert(k, v);
             }
-            row.insert("deletedAt".into(), Value::Null);
             if Self::has_timestamps(m) {
                 row.insert("updatedAt".into(), Value::String(now()));
             }
@@ -1594,8 +1770,11 @@ impl<'a> Writer<'a> {
                 values.insert(assoc.foreign_key.clone(), new.clone());
                 let snapshot = row.clone();
                 // a parent the database would not write keeps its key
-                if self.update_row(db, m, &snapshot, values).await? {
-                    row.insert(assoc.foreign_key.clone(), new);
+                if let Some(written) = self
+                    .update_one(db, m, &snapshot, values, WriteOp::Update)
+                    .await?
+                {
+                    row.extend(written);
                 }
             }
             RelationshipKind::HasOne => {
@@ -1607,13 +1786,13 @@ impl<'a> Writer<'a> {
                     if target.is_none_or(|n| n.get(&t.primary_key) != old.get(&t.primary_key)) {
                         let mut v = Map::new();
                         v.insert(assoc.foreign_key.clone(), Value::Null);
-                        self.update_row(db, t, old, v).await?;
+                        self.update_one(db, t, old, v, WriteOp::Update).await?;
                     }
                 }
                 if let Some(n) = target {
                     let mut v = Map::new();
                     v.insert(assoc.foreign_key.clone(), key);
-                    self.update_row(db, t, n, v).await?;
+                    self.update_one(db, t, n, v, WriteOp::Update).await?;
                 }
             }
             _ => {}
@@ -1642,7 +1821,8 @@ impl<'a> Writer<'a> {
             assoc.foreign_key.clone(),
             row.get(&assoc.source_key).cloned().unwrap_or(Value::Null),
         );
-        self.update_rows(db, t, children, v).await?;
+        self.update_rows(db, t, children, v, WriteOp::Update)
+            .await?;
         Ok(())
     }
 
@@ -1742,12 +1922,15 @@ impl<'a> Writer<'a> {
                     .collect();
                 if !changed.is_empty() {
                     let snapshot = target.clone();
-                    if !self.update_row(db, t, &snapshot, changed.clone()).await? {
+                    let Some(written) = self
+                        .update_one(db, t, &snapshot, changed, WriteOp::Update)
+                        .await?
+                    else {
                         // refused by the database: as if out of scope, so
                         // its nested verbs do not run either
                         continue;
-                    }
-                    for (k, val) in changed {
+                    };
+                    for (k, val) in written {
                         target.insert(k, val);
                     }
                 }
@@ -1836,7 +2019,8 @@ impl<'a> Writer<'a> {
                 .collect();
             let mut values = Map::new();
             values.insert(assoc.foreign_key.clone(), Value::Null);
-            self.update_rows(db, t, &linked, values).await?;
+            self.update_rows(db, t, &linked, values, WriteOp::Update)
+                .await?;
         }
         Ok(())
     }
@@ -1966,7 +2150,8 @@ impl<'a> Writer<'a> {
             .collect();
         let mut values = Map::new();
         values.insert(assoc.foreign_key.clone(), Value::Null);
-        self.update_rows(db, t, &drop, values).await?;
+        self.update_rows(db, t, &drop, values, WriteOp::Update)
+            .await?;
         let linked: Vec<&Value> = current.iter().filter_map(|r| r.get(pk)).collect();
         let add: Vec<&Row> = all
             .iter()
@@ -2019,7 +2204,8 @@ impl<'a> Writer<'a> {
                 .collect();
             let mut values = Map::new();
             values.insert("deletedAt".into(), Value::Null);
-            self.update_rows(db, t, &deleted, values).await?;
+            self.update_rows(db, t, &deleted, values, WriteOp::Restore)
+                .await?;
         }
         Ok(())
     }

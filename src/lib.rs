@@ -16,6 +16,7 @@
 //! - [`filter`]: portable `where` trees → sea-query conditions.
 //! - [`convert`]: column types and values ↔ gqlize types and JSON.
 //! - [`geometry`]: PostGIS geometry columns as GeoJSON (Postgres only).
+//! - [`hook`]: async write hooks that run inside the write's transaction.
 //! - [`rls`]: Postgres row-level security policies, their DDL, and the
 //!   per-transaction settings.
 //!
@@ -31,6 +32,7 @@ pub mod entity;
 pub mod extend;
 pub mod filter;
 pub mod geometry;
+pub mod hook;
 pub mod model;
 pub mod permission;
 pub mod plugin;
