@@ -298,6 +298,7 @@ pub struct ModelBuilder<E> {
     writable: Vec<String>,
     timestamps: Option<bool>,
     paranoid: bool,
+    version: Option<String>,
     rls: Option<crate::rls::RlsOptions>,
     _e: PhantomData<fn() -> E>,
 }
@@ -330,6 +331,7 @@ pub fn model<E: EntityTrait>(name: impl Into<String>) -> ModelBuilder<E> {
         order: Vec::new(),
         timestamps: None,
         paranoid: false,
+        version: None,
         rls: None,
         _e: PhantomData,
     }
@@ -723,6 +725,13 @@ impl<E: EntityTrait> ModelBuilder<E> {
         self
     }
 
+    /// Optimistic locking on the integer field `field` (Sequelize's
+    /// `version`): see [`crate::definition::ModelOptions::version`].
+    pub fn version(mut self, field: &str) -> Self {
+        self.version = Some(field.to_string());
+        self
+    }
+
     /// Postgres row-level security policies (gqlize `options.rls`), for
     /// [`crate::rls::generate_rls_sql`].
     pub fn rls(mut self, rls: crate::rls::RlsOptions) -> Self {
@@ -842,6 +851,10 @@ where
                 table_name: Some(E::default().table_name().to_string()),
                 freeze_table_name: true,
                 schema: E::default().schema_name().map(str::to_string),
+                version: self
+                    .version
+                    .clone()
+                    .map(crate::definition::VersionOption::Field),
                 rls: self.rls.clone(),
                 filters: self.filters.clone(),
             },
@@ -881,6 +894,7 @@ where
             name: self.name.clone(),
             table: E::default().table_name().to_string(),
             schema: E::default().schema_name().map(str::to_string),
+            version: self.version.clone(),
             definition,
             fields,
             associations: IndexMap::new(),

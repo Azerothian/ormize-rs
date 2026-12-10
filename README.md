@@ -24,6 +24,9 @@ GraphQL-free model layer, over a pluggable database adapter:
   hooks (`ormize::hook`, per model or for every model) run on the write's
   own transaction, so audit, revision, numbering and search rows commit or
   roll back with the record.
+- **Optimistic locking.** `options.version` (Sequelize's `version`):
+  every update, delete and restore compares and swaps the row's version
+  and raises it; a stale write fails with `code() == Some(STALE)`.
 - **Schemas.** `options.schema` (or a SeaORM entity's `schema_name`, or a
   Diesel `schema.table`) puts a model's table in a Postgres schema; every
   statement ormize builds, RLS DDL included, names it `schema.table`.

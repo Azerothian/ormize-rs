@@ -294,6 +294,13 @@ pub struct ModelOptions {
     /// Unset, the table is unqualified (the connection's search path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
+    /// Optimistic locking (Sequelize's `version`): `true` adds a `version`
+    /// field, a string names the field (declared, or added). Every update,
+    /// delete and restore checks the row is still at the version it was read
+    /// at and raises it; a row that moved on is refused as stale
+    /// ([`crate::STALE`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<VersionOption>,
     /// Postgres row-level security (gqlize `options.rls`); see [`crate::rls`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rls: Option<crate::rls::RlsOptions>,
@@ -301,6 +308,25 @@ pub struct ModelOptions {
     /// update and delete of the model passes through, by name.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub filters: IndexMap<String, GlobalFilter>,
+}
+
+/// `options.version`: `true` / `false`, or the version field's name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VersionOption {
+    On(bool),
+    Field(String),
+}
+
+impl VersionOption {
+    /// The version field, when locking is on.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            VersionOption::On(true) => Some("version"),
+            VersionOption::On(false) => None,
+            VersionOption::Field(f) => Some(f),
+        }
+    }
 }
 
 /// One global filter.
@@ -344,6 +370,7 @@ impl Default for ModelOptions {
             table_name: None,
             freeze_table_name: false,
             schema: None,
+            version: None,
             rls: None,
             filters: IndexMap::new(),
         }
