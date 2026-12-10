@@ -550,8 +550,6 @@ macro_rules! bind_value {
             V::String(x) => $q.bind::<Nullable<Text>, _>(x),
             V::Char(x) => $q.bind::<Nullable<Text>, _>(x.map(String::from)),
             V::Bytes(x) => $q.bind::<Nullable<Binary>, _>(x),
-            V::ChronoDate(x) => $q.bind::<Nullable<Date>, _>(x),
-            V::ChronoTime(x) => $q.bind::<Nullable<Time>, _>(x),
             $($extra)*
             other => {
                 let s = if super::super::is_null(&other) {
@@ -600,14 +598,13 @@ mod sqlite {
             V::SmallUnsigned(x) => q.bind::<Nullable<BigInt>, _>(x.map(i64::from)),
             V::Unsigned(x) => q.bind::<Nullable<BigInt>, _>(x.map(i64::from)),
             V::BigUnsigned(x) => q.bind::<Nullable<BigInt>, _>(x.map(|x| x as i64)),
-            V::ChronoDateTime(x) => q.bind::<Nullable<Timestamp>, _>(x),
-            V::ChronoDateTimeUtc(x) => q.bind::<Nullable<TimestamptzSqlite>, _>(x),
-            V::ChronoDateTimeWithTimeZone(x) => {
-                q.bind::<Nullable<TimestamptzSqlite>, _>(x.map(|d| d.to_utc()))
-            }
-            V::ChronoDateTimeLocal(x) => {
-                q.bind::<Nullable<TimestamptzSqlite>, _>(x.map(|d| d.to_utc()))
-            }
+            // dates as the text Diesel wrote for their chrono values
+            v @ (V::TimeDate(_)
+            | V::TimeTime(_)
+            | V::TimeDateTime(_)
+            | V::TimeDateTimeWithTimeZone(_)) => q.bind::<Nullable<Text>, _>(
+                crate::dates::sqlite_text(&v, crate::dates::SqliteStamp::Spaced).flatten(),
+            ),
             V::Json(x) => q.bind::<Nullable<Text>, _>(x.map(|j| j.to_string())),
             V::Uuid(x) => q.bind::<Nullable<Text>, _>(x.map(|u| u.to_string())),
             V::Decimal(x) => q.bind::<Nullable<Text>, _>(x.map(|d| d.to_string())),
@@ -617,6 +614,7 @@ mod sqlite {
     fn boxed(stmt: Stmt) -> Q {
         stmt.values
             .into_iter()
+            .map(crate::dates::canonical)
             .fold(sql_query(stmt.sql).into_boxed::<Sqlite>(), bind)
     }
 
@@ -712,12 +710,10 @@ mod postgres {
             V::SmallUnsigned(x) => q.bind::<Nullable<Integer>, _>(x.map(i32::from)),
             V::Unsigned(x) => q.bind::<Nullable<BigInt>, _>(x.map(i64::from)),
             V::BigUnsigned(x) => q.bind::<Nullable<BigInt>, _>(x.map(|x| x as i64)),
-            V::ChronoDateTime(x) => q.bind::<Nullable<Timestamp>, _>(x),
-            V::ChronoDateTimeUtc(x) => q.bind::<Nullable<Timestamptz>, _>(x),
-            V::ChronoDateTimeWithTimeZone(x) => {
-                q.bind::<Nullable<Timestamptz>, _>(x.map(|d| d.to_utc()))
-            }
-            V::ChronoDateTimeLocal(x) => q.bind::<Nullable<Timestamptz>, _>(x.map(|d| d.to_utc())),
+            V::TimeDate(x) => q.bind::<Nullable<Date>, _>(x),
+            V::TimeTime(x) => q.bind::<Nullable<Time>, _>(x),
+            V::TimeDateTime(x) => q.bind::<Nullable<Timestamp>, _>(x),
+            V::TimeDateTimeWithTimeZone(x) => q.bind::<Nullable<Timestamptz>, _>(x),
             V::Json(x) => q.bind::<Nullable<Jsonb>, _>(x.map(|j| *j)),
             V::Uuid(x) => q.bind::<Nullable<Uuid>, _>(x),
             V::Decimal(x) => q.bind::<Nullable<Numeric>, _>(x.map(decimal_to_big)),
@@ -727,6 +723,7 @@ mod postgres {
     fn boxed(stmt: Stmt) -> Q {
         stmt.values
             .into_iter()
+            .map(crate::dates::canonical)
             .fold(sql_query(stmt.sql).into_boxed::<Pg>(), bind)
     }
 
@@ -751,17 +748,13 @@ mod postgres {
                 Pg,
             >>::from_sql(raw)?))),
             2950 => V::Uuid(Some(<uuid::Uuid as FromSql<st::Uuid, Pg>>::from_sql(raw)?)),
-            1082 => V::ChronoDate(Some(
-                <chrono::NaiveDate as FromSql<st::Date, Pg>>::from_sql(raw)?,
-            )),
-            1083 => V::ChronoTime(Some(
-                <chrono::NaiveTime as FromSql<st::Time, Pg>>::from_sql(raw)?,
-            )),
-            1114 => V::ChronoDateTime(Some(<chrono::NaiveDateTime as FromSql<
+            1082 => V::TimeDate(Some(<time::Date as FromSql<st::Date, Pg>>::from_sql(raw)?)),
+            1083 => V::TimeTime(Some(<time::Time as FromSql<st::Time, Pg>>::from_sql(raw)?)),
+            1114 => V::TimeDateTime(Some(<time::PrimitiveDateTime as FromSql<
                 st::Timestamp,
                 Pg,
             >>::from_sql(raw)?)),
-            1184 => V::ChronoDateTimeUtc(Some(<chrono::DateTime<chrono::Utc> as FromSql<
+            1184 => V::TimeDateTimeWithTimeZone(Some(<time::OffsetDateTime as FromSql<
                 st::Timestamptz,
                 Pg,
             >>::from_sql(raw)?)),
@@ -827,12 +820,13 @@ mod mysql {
             V::SmallUnsigned(x) => q.bind::<Nullable<Unsigned<SmallInt>>, _>(x),
             V::Unsigned(x) => q.bind::<Nullable<Unsigned<Integer>>, _>(x),
             V::BigUnsigned(x) => q.bind::<Nullable<Unsigned<BigInt>>, _>(x),
-            V::ChronoDateTime(x) => q.bind::<Nullable<Datetime>, _>(x),
-            V::ChronoDateTimeUtc(x) => q.bind::<Nullable<Datetime>, _>(x.map(|d| d.naive_utc())),
-            V::ChronoDateTimeWithTimeZone(x) => {
-                q.bind::<Nullable<Datetime>, _>(x.map(|d| d.naive_utc()))
-            }
-            V::ChronoDateTimeLocal(x) => q.bind::<Nullable<Datetime>, _>(x.map(|d| d.naive_utc())),
+            V::TimeDate(x) => q.bind::<Nullable<Date>, _>(x),
+            V::TimeTime(x) => q.bind::<Nullable<Time>, _>(x),
+            V::TimeDateTime(x) => q.bind::<Nullable<Datetime>, _>(x),
+            V::TimeDateTimeWithTimeZone(x) => q.bind::<Nullable<Datetime>, _>(x.map(|d| {
+                let d = d.to_offset(time::UtcOffset::UTC);
+                time::PrimitiveDateTime::new(d.date(), d.time())
+            })),
             V::Json(x) => q.bind::<Nullable<Text>, _>(x.map(|j| j.to_string())),
             V::Uuid(x) => q.bind::<Nullable<Text>, _>(x.map(|u| u.to_string())),
             V::Decimal(x) => q.bind::<Nullable<Numeric>, _>(x.map(decimal_to_big)),
@@ -842,6 +836,7 @@ mod mysql {
     fn boxed(stmt: Stmt) -> Q {
         stmt.values
             .into_iter()
+            .map(crate::dates::canonical)
             .fold(sql_query(stmt.sql).into_boxed::<Mysql>(), bind)
     }
 
@@ -885,19 +880,17 @@ mod mysql {
                 st::Numeric,
                 Mysql,
             >>::from_sql(raw)?),
-            MysqlType::Date => V::ChronoDate(Some(<chrono::NaiveDate as FromSql<
-                st::Date,
-                Mysql,
-            >>::from_sql(raw)?)),
-            MysqlType::Time => V::ChronoTime(Some(<chrono::NaiveTime as FromSql<
-                st::Time,
-                Mysql,
-            >>::from_sql(raw)?)),
-            MysqlType::DateTime => V::ChronoDateTime(Some(<chrono::NaiveDateTime as FromSql<
+            MysqlType::Date => V::TimeDate(Some(
+                <time::Date as FromSql<st::Date, Mysql>>::from_sql(raw)?,
+            )),
+            MysqlType::Time => V::TimeTime(Some(
+                <time::Time as FromSql<st::Time, Mysql>>::from_sql(raw)?,
+            )),
+            MysqlType::DateTime => V::TimeDateTime(Some(<time::PrimitiveDateTime as FromSql<
                 st::Datetime,
                 Mysql,
             >>::from_sql(raw)?)),
-            MysqlType::Timestamp => V::ChronoDateTime(Some(<chrono::NaiveDateTime as FromSql<
+            MysqlType::Timestamp => V::TimeDateTime(Some(<time::PrimitiveDateTime as FromSql<
                 st::Timestamp,
                 Mysql,
             >>::from_sql(raw)?)),

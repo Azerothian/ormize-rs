@@ -147,9 +147,7 @@ fn verb_operation(verb: &str) -> ScopeOperation {
 
 /// The current time as Sequelize stamps it (millisecond precision).
 fn now() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
+    crate::dates::iso(crate::dates::now())
 }
 
 impl<'a> Writer<'a> {

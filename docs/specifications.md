@@ -85,6 +85,7 @@ convert between the two (§8.9).
 | `entity` | `DynEntity`, `Find`, `EntityHandle`; SeaORM entity description (`model`, `Models`) (§5.4) |
 | `table` | `TableEntity`: a model run from its metadata (§5.5) |
 | `convert` | Column types and values ↔ gqlize types and JSON (§6) |
+| `dates` | Parsing, printing and SQLite text of dates and times, with `time` (§6.2) |
 | `geometry` | PostGIS geometry columns as GeoJSON, Postgres only (§6.1) |
 | `filter` | Portable `where` → sea-query `Condition` (§7) |
 | `read` | `Reader`, `ListQuery`, eager finds, batching (§8) |
@@ -109,6 +110,7 @@ Re-exports at the crate root: `Definition`, `DefinitionError`, `Registry`,
 | `sqlite` | yes | SQLite drivers for whichever adapters are on (`sqlx-sqlite`, `diesel-async/sqlite`). |
 | `postgres` | no | Postgres drivers (`sqlx-postgres` with rustls for SeaORM, `diesel-async/postgres` over `tokio-postgres`). |
 | `mysql` | no | MySQL drivers (`sqlx-mysql` with rustls for SeaORM, `diesel-async/mysql` over `mysql_async`). |
+| `chrono` | yes | chrono values as well as `time` ones: SeaORM entities with chrono fields, and chrono `sea_query::Value`s handed in (§6.2). Turns on sea-query's and SeaORM's `with-chrono`. Off, nothing in ormize depends on chrono. |
 
 `adapter::diesel` refuses to compile (`compile_error!`) without at least one
 of `sqlite`, `postgres`, `mysql`. sea-query is always built with all three
@@ -443,11 +445,13 @@ Rust-first models: `describe::<E>("Name")` returns a `ModelBuilder<E>`;
   any adapter.
 - A create sets each column with `ActiveModel::try_set`, never `set` (which
   panics on a value of the wrong variant). A column type does not say which
-  Rust type the field is (`timestamptz` is `DateTimeWithTimeZone`,
-  `DateTimeUtc` or `DateTimeLocal`; `timestamp` is `DateTime`), so when
+  Rust type the field is (`timestamptz` is `TimeDateTimeWithTimeZone` or,
+  with the `chrono` feature, `DateTimeWithTimeZone`, `DateTimeUtc` or
+  `DateTimeLocal`; `timestamp` is `TimeDateTime` or `DateTime`), so when
   `to_db_value`'s value is refused its other spellings are tried
-  (`convert::flavours`: the same instant as each chrono type, written in
-  UTC; a typed `NULL` as every other type's `NULL`). A value none of them fit
+  (`convert::flavours`: the same instant as each `time` and chrono type,
+  written in UTC; a `DATEONLY` or `TIME` as chrono's; a typed `NULL` as
+  every other type's `NULL`). A value none of them fit
   fails with `cannot store <v> in column `<c>`: <SeaORM's error>`. Updates
   bind the value directly (`UPDATE ... SET`), which needs no field type.
 
@@ -534,8 +538,9 @@ SQLite an attached database.
   returns it. SQLite: `DECIMAL` and `BIGINT` become JS numbers. MySQL:
   `BIGINT` a number, `DECIMAL` stays text. Postgres: `BIGINT` becomes text.
 - `parse_datetime(s)` accepts what `new Date(string)` accepts in practice:
-  RFC 3339, `YYYY-MM-DD HH:MM:SS[.f] [+]zz:zz`, naive date-times (read as
-  UTC), and bare dates (midnight UTC).
+  `YYYY-MM-DD`, then `T`, `t` or a space and `HH:MM:SS[.f]`, then `Z`, an
+  offset (`+HH:MM`, `+HHMM`, `+HH`, after a space or not) or nothing (UTC);
+  a bare date is midnight UTC. Dates and times are `time` values (§6.2).
 - `ormize::js_number(f64)` writes integral values (below 2^53) without a
   fraction, as `JSON.stringify` does.
 
@@ -600,6 +605,43 @@ geometry column: geometry columns need Postgres, not SQLite ``); call it
 where the registry meets its connection. `DynEntity::try_create_table`
 refuses the DDL, and the table entity refuses reads and writes, with the
 same message (naming the table and column).
+
+### 6.2 Dates and times (`time`, and `chrono`)
+
+`src/dates.rs`. ormize's date and time values are `time` ones:
+`sea_query::Value::TimeDate` (`time::Date`, a `DATEONLY`), `TimeTime`
+(`time::Time`), `TimeDateTime` (`time::PrimitiveDateTime`, a `timestamp`,
+read as UTC) and `TimeDateTimeWithTimeZone` (`time::OffsetDateTime`, a
+`timestamptz`, kept at UTC). sea-query, SeaORM and Diesel are built with
+their `time` support (`with-time`, `diesel/time`).
+
+- **`chrono` feature (default).** Turns on sea-query's and SeaORM's
+  `with-chrono`. A chrono value handed in (a SeaORM entity's model, a
+  `sea_query::Value` from an app) is turned into its `time` value first
+  (`dates::canonical`, the same instant at UTC), wherever ormize coerces,
+  binds or prints a value; and a SeaORM entity field of a chrono type is set
+  from the matching chrono value (`convert::flavours`, §5.4). Without it
+  (`default-features = false`), no ormize code or dependency of ormize's
+  own names chrono (sea-orm and sea-query without `with-chrono` do not pull
+  it in).
+- **SQLite text.** SQLite has no date type and compares what it stores as
+  text, so the text matters. Both adapters write the text they wrote when
+  ormize's dates were chrono values (`dates::sqlite_text`): `2024-03-01`,
+  `09:30:00[.250]`, `2024-03-01 10:00:00[.250]` for a `timestamp`, and for
+  a `timestamptz` `2024-03-01T10:00:00+00:00` (SeaORM; sqlx's spelling) or
+  `2024-03-01 10:00:00+00:00` (Diesel). Fractions are chrono's `%.f`:
+  nothing, or 3, 6 or 9 digits. A database written before reads, filters
+  and sorts the same.
+- **SeaORM entities on SQLite.** SeaORM would bind a filter's date in the
+  driver's spelling for the value's Rust type (`2024-03-01T10:00:00Z` for an
+  `OffsetDateTime`), which compares wrongly with the stored text; an entity
+  with a date or time column therefore runs its finds, counts, inserts,
+  updates and deletes on SQLite as a `TableEntity` over its columns (§5.5),
+  as a geometry entity does everywhere. On Postgres and MySQL, and for
+  entities without dates, SeaORM runs them as before. The entity still needs
+  the SeaORM adapter.
+- **MySQL.** A `timestamptz` value is bound as its UTC `DATETIME`, as
+  before. (The MySQL suites were not run for this change.)
 
 ---
 
@@ -1768,7 +1810,7 @@ excluded.
 | A role rule's `any` drops its branches' `set`s, so an `any` of `own` / `tenant` branches creates unscoped | The first forcing branch's values are forced and the row is re-checked against the OR (§11.2) |
 | `add` on a belongsTo / hasOne is not in the schema (and has no accessor to run) | Refused with an error (§9.6); a filter-form `remove` on one is refused too |
 | (not in gqlize) Flattened 1:1 extension side tables in other schemas (`<ext>.<field>`, per request) | Not implemented; designed in [`docs/design/extension-side-tables.md`](design/extension-side-tables.md) |
-| (not in gqlize) `time` / `jiff` instead of `chrono` | Not implemented; dates are `chrono` throughout (see the design note's §10) |
+| (not in gqlize) `time` / `jiff` instead of `chrono` | Dates are `time` values (§6.2); chrono is the default feature `chrono`, for chrono entities and values. `jiff` is not supported: SeaORM 2.0 has no `with-jiff`. |
 
 ### 19.1 Notes on the code as it stands
 

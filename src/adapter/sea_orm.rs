@@ -68,8 +68,24 @@ fn database_message(e: &DbErr) -> Option<String> {
     }
 }
 
+/// The statement for SeaORM. On SQLite a date or time is bound as the
+/// text sqlx wrote for its chrono value ([`crate::dates::sqlite_text`]), so
+/// what is stored, and compared, is what it always was.
 fn statement(backend: Backend, s: Stmt) -> Statement {
-    Statement::from_sql_and_values(DbBackend::from(backend), s.sql, s.values)
+    let values = s.values.into_iter().map(crate::dates::canonical);
+    let values: Vec<SqlValue> = if backend == Backend::Sqlite {
+        values
+            .map(
+                |v| match crate::dates::sqlite_text(&v, crate::dates::SqliteStamp::Rfc3339) {
+                    Some(text) => SqlValue::String(text),
+                    None => v,
+                },
+            )
+            .collect()
+    } else {
+        values.collect()
+    };
+    Statement::from_sql_and_values(DbBackend::from(backend), s.sql, values)
 }
 
 /// One column of a result row, decoded as `spec.ty`. A type the driver
@@ -95,10 +111,10 @@ fn decode(row: &QueryResult, spec: &ColumnSpec) -> Result<SqlValue, DbErr> {
                     .map(Box::new),
             ),
             T::Uuid => V::Uuid(row.try_get("", c)?),
-            T::DateTime | T::Timestamp => V::ChronoDateTime(row.try_get("", c)?),
-            T::TimestampWithTimeZone => V::ChronoDateTimeUtc(row.try_get("", c)?),
-            T::Date => V::ChronoDate(row.try_get("", c)?),
-            T::Time => V::ChronoTime(row.try_get("", c)?),
+            T::DateTime | T::Timestamp => V::TimeDateTime(row.try_get("", c)?),
+            T::TimestampWithTimeZone => V::TimeDateTimeWithTimeZone(row.try_get("", c)?),
+            T::Date => V::TimeDate(row.try_get("", c)?),
+            T::Time => V::TimeTime(row.try_get("", c)?),
             T::Binary(_) | T::VarBinary(_) | T::Blob => V::Bytes(row.try_get("", c)?),
             _ => V::String(row.try_get("", c)?),
         })
@@ -306,6 +322,12 @@ impl Transaction for SeaOrmTxn {
 pub enum SeaRef<'a> {
     Conn(&'a DatabaseConnection),
     Txn(RwLockReadGuard<'a, Option<DatabaseTransaction>>),
+}
+
+/// Whether `db` is a SeaORM connection or transaction.
+pub fn is_sea_orm(db: Db<'_>) -> bool {
+    let any = db.as_any();
+    any.is::<SeaOrm>() || any.is::<SeaOrmTxn>()
 }
 
 impl<'a> SeaRef<'a> {

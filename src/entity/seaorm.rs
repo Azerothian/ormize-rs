@@ -48,8 +48,14 @@ use crate::OrmError;
 /// runs through ormize's own sea-query statements instead
 /// ([`crate::table::TableEntity`] over its columns): SeaORM's query API can
 /// neither read nor write the column as GeoJSON.
+///
+/// On SQLite, an entity with a date or time column does too (`dated`):
+/// SQLite compares dates as text, and SeaORM would bind a filter's date in
+/// its driver's spelling for the value's type, not the one ormize stores
+/// ([`crate::dates::sqlite_text`]).
 struct Handle<E> {
     table: Option<crate::table::TableEntity>,
+    dated: Option<crate::table::TableEntity>,
     _e: PhantomData<fn() -> E>,
 }
 
@@ -61,7 +67,14 @@ where
         let has_geometry = E::Column::iter().any(|c| {
             crate::geometry::Geometry::from_column_type(c.def().get_column_type()).is_some()
         });
-        let table = has_geometry.then(|| {
+        let has_dates = E::Column::iter().any(|c| {
+            use sea_orm::sea_query::ColumnType as T;
+            matches!(
+                c.def().get_column_type(),
+                T::DateTime | T::Timestamp | T::TimestampWithTimeZone | T::Date | T::Time
+            )
+        });
+        let table = || {
             let pks: Vec<String> = E::PrimaryKey::iter()
                 .map(|p| p.into_column().as_str().to_string())
                 .collect();
@@ -84,11 +97,26 @@ where
                     .collect(),
             )
             .with_schema(E::default().schema_name())
-        });
+        };
         Handle {
-            table,
+            table: has_geometry.then(table),
+            dated: (!has_geometry && has_dates).then(table),
             _e: PhantomData,
         }
+    }
+
+    /// The statements this entity runs through on `db`, if not SeaORM's
+    /// (an entity still needs the SeaORM adapter).
+    fn routed(&self, db: Db<'_>) -> Option<&crate::table::TableEntity> {
+        self.table.as_ref().or(
+            if db.backend() == Backend::Sqlite
+                && crate::adapter::sea_orm::is_sea_orm(db.for_writes())
+            {
+                self.dated.as_ref()
+            } else {
+                None
+            },
+        )
     }
 
     fn column(name: &str) -> Result<E::Column, OrmError> {
@@ -118,7 +146,7 @@ where
         db: Db<'a>,
         q: Find,
     ) -> BoxFut<'a, Result<Vec<Map<String, Value>>, OrmError>> {
-        if let Some(t) = &self.table {
+        if let Some(t) = self.routed(db) {
             return t.find(db, q);
         }
         Box::pin(async move {
@@ -151,7 +179,7 @@ where
     }
 
     fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
-        if let Some(t) = &self.table {
+        if let Some(t) = self.routed(db) {
             return t.count(db, condition);
         }
         Box::pin(async move {
@@ -168,7 +196,7 @@ where
         db: Db<'a>,
         values: Map<String, Value>,
     ) -> BoxFut<'a, Result<Map<String, Value>, OrmError>> {
-        if let Some(t) = &self.table {
+        if let Some(t) = self.routed(db) {
             return t.insert(db, values);
         }
         Box::pin(async move {
@@ -189,7 +217,7 @@ where
         values: Map<String, Value>,
         condition: Condition,
     ) -> BoxFut<'a, Result<u64, OrmError>> {
-        if let Some(t) = &self.table {
+        if let Some(t) = self.routed(db) {
             return t.update(db, values, condition);
         }
         Box::pin(async move {
@@ -210,7 +238,7 @@ where
     }
 
     fn delete<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
-        if let Some(t) = &self.table {
+        if let Some(t) = self.routed(db) {
             return t.delete(db, condition);
         }
         Box::pin(async move {
