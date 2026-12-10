@@ -24,6 +24,9 @@ GraphQL-free model layer, over a pluggable database adapter:
   hooks (`ormize::hook`, per model or for every model) run on the write's
   own transaction, so audit, revision, numbering and search rows commit or
   roll back with the record.
+- **Multi-column soft delete.** `options.softDelete` names more columns
+  (`deletedBy` from the request context, a shared `deletionId`, ...) that
+  a delete sets with `deletedAt` and a restore clears with it.
 - **Optimistic locking.** `options.version` (Sequelize's `version`):
   every update, delete and restore compares and swaps the row's version
   and raises it; a stale write fails with `code() == Some(STALE)`.

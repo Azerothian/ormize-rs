@@ -267,7 +267,7 @@ conformance fixtures are read by gqlize and this crate alike.
 | --- | --- |
 | `name` | Model name (the projection's type name). |
 | `define` | Columns in order (`IndexMap<String, FieldDefinition>`); order is significant. |
-| `options` | `ModelOptions`: `timestamps` (default **true**), `paranoid`, `tableName`, `freezeTableName`, `schema` (§5.6), `version` (§9.9), `rls` (§16), `filters` (global filters, §12.2). |
+| `options` | `ModelOptions`: `timestamps` (default **true**), `paranoid`, `tableName`, `freezeTableName`, `schema` (§5.6), `softDelete` (§9.5), `version` (§9.9), `rls` (§16), `filters` (global filters, §12.2). |
 | `relationships` | `Relationship { type, model, name, options }`; `type` is `belongsTo`, `hasOne`, `hasMany` or `belongsToMany`; options `foreignKey`, `sourceKey`, `targetKey`, `through`, `otherKey`. |
 | `comment`, `comments` | Descriptions (`comments.fields` wins over a field's own). |
 | `ignoreFields` | Fields left out of every generated type. |
@@ -950,6 +950,25 @@ where, limit}`:
 - `select(db, model, entry)`: scoped where for `Update`, reads with `limit`,
   then runs `entry.input`'s nested verbs on each row. It writes nothing
   itself.
+
+**More soft-delete columns** (`options.softDelete`, `ModelBuilder::
+soft_delete_column`). A paranoid model may name more fields that a delete
+sets together with `deletedAt`, in the same `UPDATE`, and a restore clears
+together with it (root `restore` and the nested `restore` verb alike):
+field → what a delete writes there.
+
+| Value | Written |
+| --- | --- |
+| `"$now"` | the delete's time (the same instant as `deletedAt`) |
+| `"$uuid"` | a new UUID per delete call, shared by every row that call deletes (a deletion id) |
+| `"$context.<path>"` | the request context's value at the dotted path (`$context.user.id`; `null` when missing) |
+| anything else | the value as given |
+
+The fields must be fields of the model (`deletedAt` itself is always
+written), on a paranoid model; `Registry::new` refuses anything else.
+Write hooks (§10.5) see the columns in `BeforeWrite::values` and may
+change them (a deletion id of the app's own). A database `CHECK` that
+the columns are set together is the app's to declare.
 
 ### 9.6 Relationship verbs (F)
 

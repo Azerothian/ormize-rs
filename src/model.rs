@@ -456,6 +456,29 @@ impl Model {
     pub fn soft_deletes(&self) -> bool {
         self.definition.options.paranoid
     }
+
+    /// `options.softDelete` needs a paranoid model and fields of the model.
+    pub fn validate_soft_delete(&self) -> Result<(), DefinitionError> {
+        let extra = &self.definition.options.soft_delete;
+        if extra.is_empty() {
+            return Ok(());
+        }
+        if !self.soft_deletes() {
+            return Err(DefinitionError(format!(
+                "'{}' sets softDelete columns but is not paranoid: they are written with deletedAt.",
+                self.name
+            )));
+        }
+        for field in extra.keys() {
+            if self.field(field).is_none() || field == "deletedAt" {
+                return Err(DefinitionError(format!(
+                    "softDelete column '{field}' on '{}' is not a field of the model (deletedAt is always written).",
+                    self.name
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Every model, in definition order.
@@ -499,7 +522,9 @@ impl Registry {
                     return Err(DefinitionError(format!("`{}.{field}`: {e}", def.name)));
                 }
             }
-            models.insert(def.name.clone(), base_model(def));
+            let m = base_model(def);
+            m.validate_soft_delete()?;
+            models.insert(m.name.clone(), m);
         }
 
         // relationships, in definition order, add their foreign keys

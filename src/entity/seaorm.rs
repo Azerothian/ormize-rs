@@ -299,6 +299,7 @@ pub struct ModelBuilder<E> {
     timestamps: Option<bool>,
     paranoid: bool,
     version: Option<String>,
+    soft_delete: IndexMap<String, Value>,
     rls: Option<crate::rls::RlsOptions>,
     _e: PhantomData<fn() -> E>,
 }
@@ -332,6 +333,7 @@ pub fn model<E: EntityTrait>(name: impl Into<String>) -> ModelBuilder<E> {
         timestamps: None,
         paranoid: false,
         version: None,
+        soft_delete: IndexMap::new(),
         rls: None,
         _e: PhantomData,
     }
@@ -725,6 +727,13 @@ impl<E: EntityTrait> ModelBuilder<E> {
         self
     }
 
+    /// Another soft-delete column, set with `deletedAt` and cleared with it:
+    /// see [`crate::definition::ModelOptions::soft_delete`].
+    pub fn soft_delete_column(mut self, field: &str, value: Value) -> Self {
+        self.soft_delete.insert(field.to_string(), value);
+        self
+    }
+
     /// Optimistic locking on the integer field `field` (Sequelize's
     /// `version`): see [`crate::definition::ModelOptions::version`].
     pub fn version(mut self, field: &str) -> Self {
@@ -855,6 +864,7 @@ where
                     .version
                     .clone()
                     .map(crate::definition::VersionOption::Field),
+                soft_delete: self.soft_delete.clone(),
                 rls: self.rls.clone(),
                 filters: self.filters.clone(),
             },
@@ -1017,6 +1027,7 @@ impl Models {
                 )));
             }
             let base = e.base()?;
+            base.validate_soft_delete()?;
             base.definition
                 .validate_filters()
                 .map_err(DefinitionError)?;

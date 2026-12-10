@@ -294,6 +294,14 @@ pub struct ModelOptions {
     /// Unset, the table is unqualified (the connection's search path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
+    /// More soft-delete columns on a paranoid model, set with `deletedAt` by
+    /// every delete and cleared with it by every restore: field → what a
+    /// delete writes there. `"$now"` is the delete's time, `"$uuid"` a new
+    /// UUID per delete call (shared by the rows it deletes), `"$context.a.b"`
+    /// the request context's value at that path; anything else is written
+    /// as it is. The fields must be declared.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub soft_delete: IndexMap<String, Value>,
     /// Optimistic locking (Sequelize's `version`): `true` adds a `version`
     /// field, a string names the field (declared, or added). Every update,
     /// delete and restore checks the row is still at the version it was read
@@ -370,6 +378,7 @@ impl Default for ModelOptions {
             table_name: None,
             freeze_table_name: false,
             schema: None,
+            soft_delete: IndexMap::new(),
             version: None,
             rls: None,
             filters: IndexMap::new(),

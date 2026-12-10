@@ -930,6 +930,30 @@ impl<'a> Writer<'a> {
         Ok(true)
     }
 
+    /// What a soft delete writes: `deletedAt`, and the model's
+    /// `options.softDelete` columns (`$now`: `now`; `$uuid`: `deletion`;
+    /// `$context.<path>`: the request context's value there; else the value
+    /// as given).
+    fn soft_delete_values(&self, m: &Model, now: &str, deletion: &str) -> Map<String, Value> {
+        let mut values = Map::new();
+        values.insert("deletedAt".into(), Value::String(now.to_string()));
+        let context = self.context();
+        for (field, source) in &m.definition.options.soft_delete {
+            let v = match source.as_str() {
+                Some("$now") => Value::String(now.to_string()),
+                Some("$uuid") => Value::String(deletion.to_string()),
+                Some(s) if s.starts_with("$context.") => s["$context.".len()..]
+                    .split('.')
+                    .try_fold(&context, |v, k| v.get(k))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                _ => source.clone(),
+            };
+            values.insert(field.clone(), v);
+        }
+        values
+    }
+
     /// Run the after-write hooks.
     async fn after_write(
         &self,
@@ -1364,6 +1388,8 @@ impl<'a> Writer<'a> {
         for row in &rows {
             check_version(m, row, version)?;
         }
+        // one deletion id for every row this delete stamps (`$uuid`)
+        let deletion = uuid::Uuid::new_v4().to_string();
         let mut refused: Vec<usize> = Vec::new();
         for (i, row) in rows.iter_mut().enumerate() {
             m.before(
@@ -1377,8 +1403,7 @@ impl<'a> Writer<'a> {
             let snapshot = row.clone();
             if m.soft_deletes() {
                 let n = now();
-                let mut values = Map::new();
-                values.insert("deletedAt".into(), Value::String(n.clone()));
+                let values = self.soft_delete_values(m, &n, &deletion);
                 let Some(written) = self
                     .update_one(db, m, &snapshot, values, WriteOp::Delete)
                     .await?
@@ -1461,8 +1486,7 @@ impl<'a> Writer<'a> {
             let mut inst = Value::Object(row.clone());
             m.run_hooks(&["beforeRestore"], &mut inst)?;
             let snapshot = row.clone();
-            let mut values = Map::new();
-            values.insert("deletedAt".into(), Value::Null);
+            let values = soft_delete_cleared(m);
             let Some(written) = self
                 .update_one(db, m, &snapshot, values, WriteOp::Restore)
                 .await?
@@ -2297,8 +2321,7 @@ impl<'a> Writer<'a> {
                 .iter()
                 .filter(|r| r.get("deletedAt").is_some_and(is_truthy))
                 .collect();
-            let mut values = Map::new();
-            values.insert("deletedAt".into(), Value::Null);
+            let values = soft_delete_cleared(t);
             self.update_rows(db, t, &deleted, values, WriteOp::Restore)
                 .await?;
         }
@@ -2330,6 +2353,15 @@ impl<'a> Writer<'a> {
         }
         Ok(())
     }
+}
+
+/// What a restore writes: `deletedAt` and every `options.softDelete`
+/// column, cleared together.
+fn soft_delete_cleared(m: &Model) -> Map<String, Value> {
+    std::iter::once("deletedAt")
+        .chain(m.definition.options.soft_delete.keys().map(String::as_str))
+        .map(|f| (f.to_string(), Value::Null))
+        .collect()
 }
 
 /// A version as a row holds it (a number; text from some drivers).
