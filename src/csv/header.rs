@@ -148,6 +148,58 @@ pub fn parse_header(header: &str) -> Result<HeaderPath, CsvError> {
     Ok(HeaderPath { segments, op })
 }
 
+/// A header naming a side table's field ([`crate::side`]): `reports.category`
+/// (an input), `where.reports.category[gte]` (a match column).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideHeader {
+    /// The flat field (`reports.category`), as inputs and filters name it.
+    pub field: String,
+    /// A `where.` match column.
+    pub filter: bool,
+    /// The operator a trailing `[op]` names.
+    pub op: Option<String>,
+}
+
+/// Route a header whose path starts with one of `model`'s side names (after
+/// a top-level `where`) to the side's flat field: a side prefix wins over
+/// the relationship reading of `.` (a side cannot share a relationship's
+/// name: the registry refuses it). `Ok(None)`: not a side header. A side
+/// prefix followed by anything but one of its fields is refused
+/// (`CSV_HEADER`).
+pub fn side_header(
+    model: &crate::model::Model,
+    header: &str,
+) -> Result<Option<SideHeader>, CsvError> {
+    if model.sides.is_empty() {
+        return Ok(None);
+    }
+    let path = parse_header(header)?;
+    let mut segs: &[Segment] = &path.segments;
+    let filter = segs.len() > 2 && segs[0].name == CSV_WHERE && segs[0].index.is_none();
+    if filter {
+        segs = &segs[1..];
+    }
+    let Some(side) = segs.first().and_then(|s| model.sides.get(&s.name)) else {
+        return Ok(None);
+    };
+    match segs {
+        [s, f] if s.index.is_none() && f.index.is_none() && side.fields.contains_key(&f.name) => {
+            Ok(Some(SideHeader {
+                field: side.flat(&f.name),
+                filter,
+                op: path.op.clone(),
+            }))
+        }
+        _ => Err(bad(
+            header,
+            format!(
+                "names side table \"{}\" of {}, but not one of its fields",
+                side.name, model.name
+            ),
+        )),
+    }
+}
+
 // ----- cells ------------------------------------------------------------------
 
 fn invalid(raw: &str, what: &str) -> CsvError {

@@ -59,9 +59,10 @@ pub struct RlsSqlOptions {
     pub schema: Option<String>,
 }
 
-/// A model with `options.rls` (`RlsModel`).
+/// A model with `options.rls` (`RlsModel`), or a side table with its own
+/// (`<Owner>.<side>`).
 struct RlsModel<'a> {
-    def_name: &'a str,
+    def_name: String,
     table: &'a str,
     /// The model's own schema (`options.schema`), when it has one.
     schema: Option<&'a str>,
@@ -71,19 +72,31 @@ struct RlsModel<'a> {
 
 /// `extractRlsModels`: every model that declares `options.rls`, in order.
 fn extract_rls_models(registry: &Registry) -> Vec<RlsModel<'_>> {
-    registry
-        .models
-        .values()
-        .filter_map(|m| {
-            m.definition.options.rls.as_ref().map(|rls| RlsModel {
-                def_name: &m.name,
+    let mut out = Vec::new();
+    for m in registry.models.values() {
+        if let Some(rls) = m.definition.options.rls.as_ref() {
+            out.push(RlsModel {
+                def_name: m.name.clone(),
                 table: &m.table,
                 schema: m.schema.as_deref(),
                 rls,
                 model: m,
-            })
-        })
-        .collect()
+            });
+        }
+        // its side tables' own policies (`<Owner>.<side>` to the compiler)
+        for s in m.sides.values() {
+            if let Some(rls) = s.rls.as_ref() {
+                out.push(RlsModel {
+                    def_name: format!("{}.{}", m.name, s.name),
+                    table: &s.table,
+                    schema: s.schema.as_deref(),
+                    rls,
+                    model: m,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// `compileModelPolicies`: every policy of one model.
@@ -189,7 +202,7 @@ fn compile_all(
             out.push(None);
             continue;
         }
-        let compiled = compile_model_policies(compiler, m.def_name, m.table, m.rls)?;
+        let compiled = compile_model_policies(compiler, &m.def_name, m.table, m.rls)?;
         for policy in &compiled {
             for f in compiler.hops.values_mut() {
                 if policy.sql.contains(&f.qualified) {
@@ -573,7 +586,7 @@ pub fn deleted_at_warnings(registry: &Registry, soft_delete_flag: Option<&str>) 
     }
     let mut out = Vec::new();
     for m in extract_rls_models(registry) {
-        if !m.rls.enabled || !m.model.soft_deletes() {
+        if !m.rls.enabled || !m.model.soft_deletes() || m.def_name.contains('.') {
             continue;
         }
         for (key, decl) in &m.rls.policies {
