@@ -527,8 +527,9 @@ for a plugin. Diesel-described models are `Definition`s and take
 
 **Model.** `Model::sides: IndexMap<String, SideTable>`. Every side field is
 a field of the model, `<side>.<field>` (`reports.category`), in
-`Model::fields` with `FieldMeta::side = Some("reports")` and `column` the
-side's own column; side fields come after the owner's (after foreign keys).
+`Model::fields` with `column` the side's own column (`Model::side_name`
+says which side; `FieldMeta` has no field for it, so code that builds a
+`FieldMeta` field by field keeps compiling); side fields come after the owner's (after foreign keys).
 So everything that resolves fields by name (filters, order, keyset cursors,
 inputs, gates, CSV columns) sees them as fields; only column references know
 where they live (`Model::column_ref(field)`: the owner's
@@ -590,9 +591,14 @@ client's and are not checked.
 - *Update:* only changed fields are written (D5). The owner's `UPDATE` runs
   (with the version's compare-and-swap and `updatedAt`), then each side with
   a changed field is upserted (`INSERT ... ON CONFLICT (key) DO UPDATE`,
-  MySQL `ON DUPLICATE KEY UPDATE`; sea-query's `OnConflict`). A model with
-  sides writes row by row. A row the database refused leaves its sides
-  unwritten.
+  sea-query's `OnConflict`; on MySQL a `SELECT ... FOR UPDATE` of the side's
+  key, then an `UPDATE` or `INSERT`, because `ON DUPLICATE KEY UPDATE` fires
+  on any unique key and would update another record's side row when a
+  unique side field clashes). A model with sides writes row by row. When
+  only side fields change, the owner's row is still updated (its key set to
+  itself), so the database decides (row-level security, triggers) before a
+  side row is written; a row it refused leaves its sides unwritten. A write
+  hook's value for a side the request excludes is written but not returned.
 - *Version (§9.9):* the record's version is the owner's: it is raised even
   when only a side field changed. A side's `version` column holds the
   owner's version: written with the side's values, and raised on a side
@@ -1473,9 +1479,10 @@ nothing changes without it:
   (refusing a denied relationship), and checks an exposed method's `where:
   "column"` as its column. `permission::check_order` checks the fields an
   order expands to (an exposed method's `orderBy` as its columns); the key
-  tiebreaker ormize appends is not the client's. Custom `where` operators
-  (model code) and `__via` scope markers are not client fields. Both
-  follow `Gates::field`, so `id` is always allowed.
+  tiebreaker ormize appends is not the client's. A custom `where` operator
+  is checked as the filter it expands to (as is the side-table check,
+  §5.7); `__via` scope markers are not client fields. Both follow
+  `Gates::field_of`, so `id` and the primary key are always allowed.
 
 A projection that builds its schema from the same gates never lets a
 client name a denied field; this is for callers whose filters arrive as

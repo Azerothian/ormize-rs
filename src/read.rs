@@ -191,7 +191,13 @@ impl<'a> Reader<'a> {
     /// ([`crate::SIDE_NOT_INCLUDED`]): in the client's filter, order and
     /// keyset cursor, and required relationships' filters.
     fn check_sides(&self, m: &Model, q: &ListQuery) -> Result<(), OrmError> {
-        if !self.registry.models.values().any(|x| !x.sides.is_empty()) {
+        if q.sides.is_none() && !self.registry.models.values().any(|x| !x.sides.is_empty()) {
+            return Ok(());
+        }
+        if self.permission.is_none() && self.side_gate.is_some() {
+            // a writer's own read: its filters are the write's, with the
+            // scope merged in; the writer checked the client's part itself
+            // (a scope may name a side the request excludes)
             return Ok(());
         }
         let root = self.included_sides(m, q.sides.as_ref())?;
@@ -437,7 +443,7 @@ impl<'a> Reader<'a> {
             .into_iter()
             .map(|(f, desc)| {
                 let f = m.field(&f).expect("ordered field");
-                let column = match &f.side {
+                let column = match m.side_name(&f.name) {
                     // a side column as a joined read names it
                     Some(s) => format!("{s}.{}", f.column),
                     None => f.column.clone(),
@@ -1056,12 +1062,12 @@ impl<'a> Reader<'a> {
             let f = rm
                 .field(a)
                 .ok_or_else(|| OrmError::msg(format!("`{}` has no field `{a}`", rm.name)))?;
-            match &f.side {
+            match rm.side_name(&f.name) {
                 None => {
                     sub.column(Alias::new(&f.column));
                 }
                 Some(s) => {
-                    if !root_sides.contains(s) {
+                    if !root_sides.iter().any(|r| r == s) {
                         continue;
                     }
                     let c = format!("{s}.{}", f.column);
@@ -1069,18 +1075,17 @@ impl<'a> Reader<'a> {
                         sub.expr_as(Expr::col((Alias::new(s), Alias::new(&c))), Alias::new(&c));
                         side_cols.push(c);
                     }
-                    if !joined.contains(s) {
-                        joined.push(s.clone());
+                    if !joined.iter().any(|j| j == s) {
+                        joined.push(s.to_string());
                     }
                 }
             }
         }
         for (c, _) in &order {
             let side = rm.fields.values().find_map(|f| {
-                f.side
-                    .as_ref()
+                rm.side_name(&f.name)
                     .filter(|s| *c == format!("{s}.{}", f.column))
-                    .cloned()
+                    .map(str::to_string)
             });
             if let Some(s) = side {
                 if !side_cols.contains(c) {
@@ -1301,7 +1306,11 @@ impl<'a> Reader<'a> {
                     );
                 }
             }
-            for f in target.fields.values().filter(|f| f.side.is_none()) {
+            for f in target
+                .fields
+                .values()
+                .filter(|f| target.side_name(&f.name).is_none())
+            {
                 let c = Expr::col((Alias::new(&path), Alias::new(&f.column)));
                 // a geometry column as its GeoJSON (decoded as `columns()`
                 // types it: JSON)
@@ -1571,7 +1580,7 @@ fn value_expr(value: &Value) -> sea_query::SimpleExpr {
 pub fn to_fields(m: &Model, mut row: Map<String, Value>, backend: Backend) -> Row {
     let mut out = Row::new();
     for f in m.fields.values() {
-        let v = match &f.side {
+        let v = match m.side_name(&f.name) {
             None => row.remove(&f.column).unwrap_or(Value::Null),
             // a side the read did not include: absent, not null
             Some(s) => match row.remove(&format!("{s}.{}", f.column)) {
@@ -1592,7 +1601,7 @@ pub fn to_fields(m: &Model, mut row: Map<String, Value>, backend: Backend) -> Ro
 pub fn to_columns(m: &Model, row: &Row) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in row {
-        if let Some(f) = m.field(k).filter(|f| f.side.is_none()) {
+        if let Some(f) = m.field(k).filter(|f| m.side_name(&f.name).is_none()) {
             out.insert(f.column.clone(), v.clone());
         }
     }

@@ -11,8 +11,8 @@
 //! ```
 //!
 //! A record is **flat**: a side's fields are fields of the model named
-//! `<side>.<field>` (`reports.category`), in [`Model::fields`] with
-//! [`FieldMeta::side`] set and their column the side's own. Reads LEFT JOIN
+//! `<side>.<field>` (`reports.category`), in [`Model::fields`] with their
+//! column the side's own ([`Model::side_name`] says which side). Reads LEFT JOIN
 //! the sides (a record without a side row reads its side fields as `null`);
 //! writes insert / upsert the side rows of the fields they change, in the
 //! same transaction; soft deletes and restores stamp the side rows that
@@ -322,8 +322,8 @@ impl SideTable {
         Ok(())
     }
 
-    /// `INSERT ... ON CONFLICT (key) DO UPDATE` (MySQL: `ON DUPLICATE KEY
-    /// UPDATE`) the side row of `key` with column `values`.
+    /// `INSERT ... ON CONFLICT (key) DO UPDATE` the side row of `key` with
+    /// column `values` (MySQL: a locked look-up, then `UPDATE` or `INSERT`).
     pub(crate) async fn upsert(
         &self,
         db: Db<'_>,
@@ -332,6 +332,24 @@ impl SideTable {
     ) -> Result<(), OrmError> {
         if values.is_empty() {
             return Ok(());
+        }
+        if db.backend() == crate::adapter::Backend::MySql {
+            // MySQL's `ON DUPLICATE KEY UPDATE` fires on any unique key, not
+            // only the side's key: a value clashing with another record's
+            // unique side field would update that record's row. So: the row
+            // of `key`, locked, then an UPDATE or an INSERT (a clash fails as
+            // a unique violation, as on the other databases).
+            let mut q = Query::select();
+            q.expr_as(Expr::cust("COUNT(*)"), Alias::new("n"))
+                .from(self.table_name())
+                .cond_where(self.key_condition(key)?)
+                .lock_exclusive();
+            let exists = crate::adapter::query_u64(db, db.backend().build(&q)).await? > 0;
+            return if exists {
+                self.update(db, key, values).await
+            } else {
+                self.insert(db, key, values).await
+            };
         }
         let pairs = self.typed(values)?;
         let mut q = Query::insert();
@@ -559,7 +577,6 @@ pub fn attach(m: &mut Model, mut side: SideTable) -> Result<(), DefinitionError>
                 f.column
             ));
         }
-        f.side = Some(side.name.clone());
         f.foreign_key = false;
         f.foreign_target = None;
     }
@@ -593,11 +610,18 @@ pub fn validate(registry: &Registry) -> Result<(), DefinitionError> {
 }
 
 impl Model {
+    /// The name of the side a field lives in, if any: `reports` for
+    /// `reports.category` when side `reports` has a field `category` (a
+    /// field's own name cannot contain `.`, so the last `.` splits it).
+    pub fn side_name(&self, field: &str) -> Option<&str> {
+        let (side, name) = field.rsplit_once('.')?;
+        let side = self.sides.get(side)?;
+        side.fields.contains_key(name).then_some(side.name.as_str())
+    }
+
     /// The side a field lives in, if any.
     pub fn side_of(&self, field: &str) -> Option<&SideTable> {
-        self.field(field)
-            .and_then(|f| f.side.as_deref())
-            .and_then(|s| self.sides.get(s))
+        self.side_name(field).and_then(|s| self.sides.get(s))
     }
 
     /// A field's column as a statement over the model's table names it:
@@ -606,7 +630,7 @@ impl Model {
     /// [`crate::table::TableEntity`] read joins it).
     pub fn column_ref(&self, field: &str) -> Option<sea_query::ColumnName> {
         let f = self.field(field)?;
-        Some(match &f.side {
+        Some(match self.side_name(&f.name) {
             None => self.column_name(&f.column),
             Some(s) => (Alias::new(s), Alias::new(format!("{s}.{}", f.column))).into(),
         })
@@ -627,9 +651,9 @@ impl Model {
         let mut sides: IndexMap<String, Map<String, Value>> = IndexMap::new();
         for (k, v) in values {
             match self.field(k) {
-                Some(f) if f.side.is_some() => {
+                Some(f) if self.side_name(&f.name).is_some() => {
                     sides
-                        .entry(f.side.clone().expect("side"))
+                        .entry(self.side_name(&f.name).expect("side").to_string())
                         .or_default()
                         .insert(f.column.clone(), v.clone());
                 }
@@ -700,6 +724,9 @@ pub fn check_where(
                 .and_then(|d| d.where_.as_ref());
             if let Some(Value::String(column)) = declared {
                 check_field(m, included, column)?;
+            } else if let Some(op) = m.methods.where_operators.get(key) {
+                // a `where` operator stands for the filter it expands to
+                check_where(registry, included, model, &op(v)?)?;
             }
             continue;
         }
@@ -710,7 +737,7 @@ pub fn check_where(
 
 /// Refuse `field` of `m` when it belongs to a side the request excludes.
 pub fn check_field(m: &Model, included: &dyn Included, field: &str) -> Result<(), OrmError> {
-    match m.field(field).and_then(|f| f.side.as_deref()) {
+    match m.side_name(field) {
         Some(s) if !included.includes(m, s) => Err(not_included(&m.name, s, field)),
         _ => Ok(()),
     }

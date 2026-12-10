@@ -173,7 +173,7 @@ impl TableEntity {
         let mut columns = Vec::with_capacity(m.fields.len());
         let mut defaults = Vec::with_capacity(m.fields.len());
         // a side table's fields are read through its join
-        for f in m.fields.values().filter(|f| f.side.is_none()) {
+        for f in m.fields.values().filter(|f| m.side_name(&f.name).is_none()) {
             let ty = column_type(&f.data_type);
             let default = f
                 .default_value

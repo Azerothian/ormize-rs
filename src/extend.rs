@@ -736,7 +736,6 @@ impl ModelExtensions {
                     ddl_not_null: col.ddl_not_null,
                     unique: col.unique,
                     deprecated: col.deprecated.clone(),
-                    side: None,
                 };
                 m.fields.insert(field_name.clone(), meta);
 

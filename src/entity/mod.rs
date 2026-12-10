@@ -70,8 +70,16 @@ pub trait DynEntity: Send + Sync {
         condition: Condition,
         sides: Vec<String>,
     ) -> BoxFut<'a, Result<u64, OrmError>> {
-        let _ = sides;
-        self.count(db, condition)
+        if sides.is_empty() {
+            return self.count(db, condition);
+        }
+        // an entity that does not join side tables cannot count over them
+        Box::pin(async move {
+            Err(OrmError::msg(format!(
+                "this entity cannot count with side tables joined ({})",
+                sides.join(", ")
+            )))
+        })
     }
     /// The table's columns and the types to decode them as (a raw result,
     /// such as an eager find's JOIN, is decoded with them).
