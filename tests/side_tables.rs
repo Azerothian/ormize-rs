@@ -7,7 +7,8 @@
 //! delete and restore, hard delete, hooks), per-request exclusion
 //! (`Permission::side`, `ListQuery::sides`, `SIDE_NOT_INCLUDED`), CSV, the
 //! read cache, RLS SQL and DDL. SQLite always (no schemas there: unqualified
-//! side tables); Postgres with `ORMIZE_PG_A` (SeaORM) and `ORMIZE_PG_B`
+//! side tables); MySQL (unqualified too) with `ORMIZE_MYSQL_A` / `_B`;
+//! Postgres with `ORMIZE_PG_A` (SeaORM) and `ORMIZE_PG_B`
 //! (Diesel).
 
 use std::sync::{Arc, Mutex};
@@ -1061,6 +1062,34 @@ async fn side_tables_on_postgres_diesel() {
         .await
         .expect("connect");
     exercise(&pool, true).await;
+}
+
+/// MySQL has no schemas either: unqualified side tables, as on SQLite.
+/// `ORMIZE_MYSQL_A` / `ORMIZE_MYSQL_B` must be empty databases.
+#[cfg(all(feature = "mysql", feature = "sea-orm"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn side_tables_on_mysql_sea_orm() {
+    let Ok(a) = std::env::var("ORMIZE_MYSQL_A") else {
+        eprintln!("ORMIZE_MYSQL_A unset: skipped");
+        return;
+    };
+    let pool =
+        ormize::adapter::sea_orm::pool(sea_orm::Database::connect(&a).await.expect("connect"));
+    exercise(&pool, false).await;
+}
+
+#[cfg(all(feature = "mysql", feature = "diesel"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn side_tables_on_mysql_diesel() {
+    let Ok(b) = std::env::var("ORMIZE_MYSQL_B") else {
+        eprintln!("ORMIZE_MYSQL_B unset: skipped");
+        return;
+    };
+    let pool =
+        ormize::adapter::diesel::connect::<ormize::adapter::diesel::AsyncMysqlConnection>(&b)
+            .await
+            .expect("connect");
+    exercise(&pool, false).await;
 }
 
 #[test]
