@@ -242,10 +242,10 @@ can gain a field without breaking it (item 6 had to drop a
 
 First left out of this stack as not cheap; since done on its own branch
 (`ormize/time`, stacked on this one). Dates are `time` values throughout
-(`ormize::dates`, specification §6.2). chrono stays, as the default feature
+(`ormize::dates`, specification §6.2). chrono stays, as the opt-in feature
 `chrono`, for SeaORM entities with chrono fields (gqlize-rs's tests have
-one); `default-features = false` without it gives a build with no chrono in
-ormize's dependency graph, so core's `deny.toml` needs no `ormize` entry in
-its `chrono` wrappers list. `jiff` is not offered: SeaORM 2.0 has
+one, so it enables `features = ["chrono"]`); the default build has no chrono
+in ormize's dependency graph, so core's `deny.toml` needs no `ormize` entry
+in its `chrono` wrappers list. `jiff` is not offered: SeaORM 2.0 has
 `with-time` but no `with-jiff`, so `time` is the one type both adapters
 share.

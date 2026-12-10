@@ -53,9 +53,9 @@ GraphQL-free model layer, over a pluggable database adapter:
 - **Read cache.** Pluggable store (`MemoryCacheStore` LRU), TTL, request
   merging, per-model invalidation tags.
 - **Dates.** Dates and times are [`time`](https://docs.rs/time) values
-  (`ormize::dates`). The default feature `chrono` also accepts chrono values
-  and SeaORM entities with chrono fields; with `default-features = false`
-  (and `chrono` left off) nothing in ormize depends on chrono.
+  (`ormize::dates`). The opt-in feature `chrono` also accepts chrono values
+  and SeaORM entities with chrono fields; without it (the default) nothing in
+  ormize depends on chrono.
 
 [gqlize-rs](https://github.com/Azerothian/gqlize-rs) builds the GraphQL
 schema on top of it; [parton-rs](https://github.com/Azerothian/parton-rs)

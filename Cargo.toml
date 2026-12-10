@@ -9,7 +9,7 @@ repository = "https://github.com/Azerothian/ormize-rs"
 publish = false
 
 [features]
-default = ["sea-orm", "sqlite", "chrono"]
+default = ["sea-orm", "sqlite"]
 # adapters
 sea-orm = ["dep:sea-orm"]
 diesel = [
@@ -29,9 +29,9 @@ sqlite = ["sea-orm?/sqlx-sqlite", "diesel?/sqlite", "diesel-async?/sqlite"]
 postgres = ["sea-orm?/sqlx-postgres", "sea-orm?/runtime-tokio-rustls", "diesel-async?/postgres"]
 mysql = ["sea-orm?/sqlx-mysql", "sea-orm?/runtime-tokio-rustls", "diesel-async?/mysql"]
 # chrono values too: SeaORM entities with chrono fields, and chrono
-# `sea_query::Value`s handed in. Dates are `time` either way; on by default
-# for compatibility, off (`default-features = false`) for a build with no
-# chrono in it.
+# `sea_query::Value`s handed in. Dates are `time` either way. Off by default,
+# so a default build has no chrono in it; turn it on with
+# `features = ["chrono"]`.
 chrono = ["dep:chrono", "sea-query/with-chrono", "sea-orm?/with-chrono"]
 
 [dependencies]
