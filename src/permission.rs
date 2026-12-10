@@ -129,6 +129,15 @@ pub trait Permission: Send + Sync {
     fn refuse_denied_fields(&self) -> bool {
         false
     }
+    /// Whether the request includes side table `side` of `model`
+    /// ([`crate::side`]): an excluded side is not read or written, its
+    /// fields are absent from rows, and naming one of them is refused
+    /// ([`crate::SIDE_NOT_INCLUDED`]). Reads ask the reader's permission
+    /// ([`crate::read::Reader::permission`]), writes the scope's
+    /// ([`crate::scope::ScopeCx::permission`]). Default: included.
+    fn side(&self, model: &str, side: &str) -> bool {
+        true
+    }
 }
 
 /// The mutation kinds of `isMutationAllowed`.
@@ -226,6 +235,10 @@ impl<'a> Gates<'a> {
     }
     pub fn mutation_csv(&self, model: &str) -> bool {
         self.0.is_none_or(|p| p.mutation_csv(model))
+    }
+    /// [`Permission::side`]: no bag includes every side.
+    pub fn side(&self, model: &str, side: &str) -> bool {
+        self.0.is_none_or(|p| p.side(model, side))
     }
 }
 

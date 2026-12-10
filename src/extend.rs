@@ -244,6 +244,7 @@ struct TransformExt {
 #[derive(Clone, Default)]
 pub struct ModelExtension {
     columns: Vec<ColumnExt>,
+    sides: Vec<crate::side::SideTable>,
     relationships: Vec<RelExt>,
     hooks: Vec<(String, ModelHookFn)>,
     write_hooks: Vec<Arc<dyn crate::hook::WriteHook>>,
@@ -258,6 +259,10 @@ impl std::fmt::Debug for ModelExtension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModelExtension")
             .field("columns", &self.columns)
+            .field(
+                "sides",
+                &self.sides.iter().map(|s| &s.name).collect::<Vec<_>>(),
+            )
             .field("relationships", &self.relationships)
             .field(
                 "hooks",
@@ -292,6 +297,19 @@ impl ModelExtension {
     /// Add a column (and its model field) to the model.
     pub fn column(mut self, col: ColumnExt) -> Self {
         self.columns.push(col);
+        self
+    }
+
+    /// Side tables added by this extension, in registration order.
+    pub fn sides(&self) -> &[crate::side::SideTable] {
+        &self.sides
+    }
+
+    /// Add a flattened 1:1 side table ([`crate::side`]): its fields become
+    /// the model's as `<side>.<field>`, read through a LEFT JOIN and
+    /// written to the side's own table.
+    pub fn side_table(mut self, side: crate::side::SideTable) -> Self {
+        self.sides.push(side);
         self
     }
 
@@ -579,6 +597,7 @@ impl ModelExtension {
     /// Merge another extension for the same model into `self` in order.
     pub fn merge(&mut self, other: ModelExtension) {
         self.columns.extend(other.columns);
+        self.sides.extend(other.sides);
         self.relationships.extend(other.relationships);
         self.hooks.extend(other.hooks);
         self.write_hooks.extend(other.write_hooks);
@@ -717,6 +736,7 @@ impl ModelExtensions {
                     ddl_not_null: col.ddl_not_null,
                     unique: col.unique,
                     deprecated: col.deprecated.clone(),
+                    side: None,
                 };
                 m.fields.insert(field_name.clone(), meta);
 
@@ -806,7 +826,13 @@ impl ModelExtensions {
                     .insert(tr.name.clone(), tr.handler.clone());
             }
 
-            if added_columns {
+            for side in &ext.sides {
+                crate::side::attach(m, side.clone())?;
+            }
+
+            if added_columns || !ext.sides.is_empty() {
+                // a model with sides reads and writes through TableEntity
+                // (which joins them), keeping its base's schema registration
                 let base = m.entity.take();
                 m.entity = Some(EntityHandle(Arc::new(ExtendedEntity::of(base, m))));
             }
@@ -1012,6 +1038,7 @@ impl ModelExtensions {
         if needs_attach {
             registry.attach_tables();
         }
+        crate::side::validate(registry)?;
 
         Ok(())
     }
@@ -1211,6 +1238,15 @@ impl DynEntity for ExtendedEntity {
 
     fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {
         self.table.count(db, condition)
+    }
+
+    fn count_sides<'a>(
+        &'a self,
+        db: Db<'a>,
+        condition: Condition,
+        sides: Vec<String>,
+    ) -> BoxFut<'a, Result<u64, OrmError>> {
+        self.table.count_sides(db, condition, sides)
     }
 
     fn columns(&self) -> Vec<ColumnSpec> {

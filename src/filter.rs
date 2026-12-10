@@ -27,6 +27,12 @@ pub struct FilterCtx<'a> {
     /// Qualify the model's columns with this table alias (a condition in a
     /// JOIN's `ON`, where a bare column could name two tables).
     pub qualifier: Option<String>,
+    /// The model's side tables ([`crate::side`]) are joined under their
+    /// names (a [`crate::table::TableEntity`] read): a side field at the top
+    /// level is read through the join, and its side recorded here. `None`
+    /// (the default): a side field is read with a correlated subquery,
+    /// which needs no join.
+    pub side_joins: Option<std::cell::RefCell<Vec<String>>>,
 }
 
 impl<'a> FilterCtx<'a> {
@@ -36,7 +42,25 @@ impl<'a> FilterCtx<'a> {
             registry,
             aliases: Cell::new(0),
             qualifier: None,
+            side_joins: None,
         }
+    }
+
+    /// A context for a statement that joins the model's sides under their
+    /// names ([`Self::side_joins`]).
+    pub fn joined(backend: Backend, registry: Option<&'a Registry>) -> Self {
+        FilterCtx {
+            side_joins: Some(Default::default()),
+            ..Self::new(backend, registry)
+        }
+    }
+
+    /// The sides a joined context's conditions named, in order.
+    pub fn joined_sides(&self) -> Vec<String> {
+        self.side_joins
+            .as_ref()
+            .map(|s| s.borrow().clone())
+            .unwrap_or_default()
     }
 }
 
@@ -310,9 +334,10 @@ fn object(
                 let Some(meta) = model.field(field) else {
                     return Err(Error::msg(format!("unknown filter field {field}")));
                 };
+                let column = field_column(cx, model, meta, parent_ref);
                 let Value::Object(ops) = v else {
                     if matches!(v, Value::Null) {
-                        all = all.add(qcol(qualified(cx, parent_ref), &meta.column).is_null());
+                        all = all.add(column.is_null());
                         continue;
                     }
                     return Err(Error::msg(format!("bad filter for {field}")));
@@ -323,7 +348,7 @@ fn object(
                         all = all.add(geometry_operator(
                             cx,
                             &g,
-                            qcol(qualified(cx, parent_ref), &meta.column),
+                            column.clone(),
                             &model.name,
                             field,
                             op,
@@ -336,8 +361,7 @@ fn object(
                 for (op, value) in ops {
                     all = all.add(operator(
                         cx,
-                        qualified(cx, parent_ref),
-                        &meta.column,
+                        column.clone(),
                         op,
                         &typed(meta, value),
                         &bind,
@@ -439,6 +463,7 @@ impl Bind {
         let ty = model
             .entity
             .as_ref()
+            .filter(|_| meta.side.is_none())
             .and_then(|e| e.0.columns().into_iter().find(|c| c.name == meta.column))
             .map(|c| c.ty)
             .unwrap_or_else(|| crate::convert::column_type(&meta.data_type));
@@ -557,6 +582,40 @@ fn qualified<'q>(cx: &'q FilterCtx, parent_ref: Parent<'_>) -> Option<&'q str> {
     }
 }
 
+/// A field's column where the filter reads it: the owner's column (bare, or
+/// qualified by the context's alias), or a side field's
+/// ([`crate::side`]): through the side's join at the top level of a joined
+/// read ([`FilterCtx::side_joins`]), else a subquery correlated to the
+/// parent row's key.
+fn field_column(
+    cx: &FilterCtx,
+    model: &Model,
+    meta: &crate::model::FieldMeta,
+    parent_ref: Parent<'_>,
+) -> Expr {
+    let Some(side) = meta.side.as_deref().and_then(|s| model.sides.get(s)) else {
+        return qcol(qualified(cx, parent_ref), &meta.column);
+    };
+    if let (Parent::Table(_), Some(used)) = (parent_ref, &cx.side_joins) {
+        let mut used = used.borrow_mut();
+        if !used.contains(&side.name) {
+            used.push(side.name.clone());
+        }
+        return Expr::col((
+            Alias::new(&side.name),
+            Alias::new(side.alias_of(&meta.column)),
+        ));
+    }
+    let n = cx.aliases.get();
+    cx.aliases.set(n + 1);
+    crate::side::scalar(
+        side,
+        &meta.column,
+        &format!("_s{n}"),
+        Expr::col(parent_ref.column(&side.owner_key)),
+    )
+}
+
 /// A column, qualified when asked.
 pub fn qcol(qualifier: Option<&str>, column: &str) -> Expr {
     match qualifier {
@@ -567,13 +626,12 @@ pub fn qcol(qualifier: Option<&str>, column: &str) -> Expr {
 
 fn operator(
     cx: &FilterCtx,
-    qualifier: Option<&str>,
-    column: &str,
+    column: Expr,
     op: &str,
     v: &Value,
     bind: &Bind,
 ) -> Result<Condition, Error> {
-    let raw = || qcol(qualifier, column);
+    let raw = || column.clone();
     // the column as its values compare (a JSON column as `jsonb`)
     let c = || bind.column(raw());
     let json_to_expr = |v: &Value| bind.value(v);

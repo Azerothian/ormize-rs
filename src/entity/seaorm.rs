@@ -863,6 +863,7 @@ where
                     ddl_not_null: !def.is_null(),
                     unique: def.is_unique(),
                     deprecated: self.column_deprecations.get(&name).cloned(),
+                    side: None,
                 },
             );
         }
@@ -895,6 +896,7 @@ where
                 soft_delete: self.soft_delete.clone(),
                 rls: self.rls.clone(),
                 filters: self.filters.clone(),
+                sides: IndexMap::new(),
             },
             relationships: Vec::new(),
             comment: self.comment.clone(),
@@ -940,6 +942,7 @@ where
             primary_keys,
             entity: Some(EntityHandle(Arc::new(Handle::<E>::new()))),
             methods: self.methods.clone(),
+            sides: IndexMap::new(),
         })
     }
 }

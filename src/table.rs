@@ -64,6 +64,8 @@ pub struct TableEntity {
     geo: Vec<Option<Geometry>>,
     /// Optional SQL `DEFAULT` value per column (for `CREATE TABLE`).
     defaults: Vec<Option<sea_query::Value>>,
+    /// The model's side tables ([`crate::side`]), LEFT JOINed by reads.
+    sides: Vec<crate::side::SideJoin>,
 }
 
 impl TableEntity {
@@ -84,7 +86,52 @@ impl TableEntity {
             specs,
             geo,
             defaults,
+            sides: Vec::new(),
         }
+    }
+
+    /// The side tables a read of this table joins.
+    pub fn sides(&self) -> &[crate::side::SideJoin] {
+        &self.sides
+    }
+
+    /// The same table with side tables ([`crate::side`]).
+    pub fn with_sides(mut self, sides: Vec<crate::side::SideJoin>) -> Self {
+        self.sides = sides;
+        self
+    }
+
+    fn side(&self, name: &str) -> Result<&crate::side::SideJoin, OrmError> {
+        self.sides
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| OrmError::msg(format!("{} has no side table `{name}`", self.table)))
+    }
+
+    /// LEFT JOIN the sides `names` (each once, under its name) onto `s`.
+    fn join_sides(
+        &self,
+        s: &mut sea_query::SelectStatement,
+        names: &[&str],
+    ) -> Result<(), OrmError> {
+        let mut seen: Vec<&str> = Vec::new();
+        for n in names {
+            if seen.contains(n) {
+                continue;
+            }
+            seen.push(n);
+            let side = self.side(n)?;
+            side.join(
+                s,
+                n,
+                Expr::col(column_name(
+                    self.schema.as_deref(),
+                    &self.table,
+                    &side.owner_key,
+                )),
+            );
+        }
+        Ok(())
     }
 
     /// The same table in `schema` (`None`: unqualified).
@@ -125,7 +172,8 @@ impl TableEntity {
     pub fn of(m: &Model) -> Self {
         let mut columns = Vec::with_capacity(m.fields.len());
         let mut defaults = Vec::with_capacity(m.fields.len());
-        for f in m.fields.values() {
+        // a side table's fields are read through its join
+        for f in m.fields.values().filter(|f| f.side.is_none()) {
             let ty = column_type(&f.data_type);
             let default = f
                 .default_value
@@ -142,7 +190,9 @@ impl TableEntity {
             });
             defaults.push(default);
         }
-        let mut entity = TableEntity::new(m.table.clone(), columns).with_schema(m.schema.clone());
+        let mut entity = TableEntity::new(m.table.clone(), columns)
+            .with_schema(m.schema.clone())
+            .with_sides(m.side_joins());
         entity.defaults = defaults;
         entity
     }
@@ -311,13 +361,55 @@ impl DynEntity for TableEntity {
         Box::pin(async move {
             self.require_backend(db.backend())?;
             let mut s = self.select();
+            let mut specs = std::borrow::Cow::Borrowed(&self.specs);
+            if !self.sides.is_empty() {
+                // the sides read, then those only the condition or the order names
+                let read: Vec<&str> = match &q.sides {
+                    None => self.sides.iter().map(|x| x.name.as_str()).collect(),
+                    Some(l) => l.iter().map(String::as_str).collect(),
+                };
+                let mut joined = read.clone();
+                joined.extend(q.joins.iter().map(String::as_str));
+                for (col, _) in &q.order {
+                    if self.column(col).is_err() {
+                        if let Some(x) = self
+                            .sides
+                            .iter()
+                            .find(|x| x.columns.iter().any(|c| &x.alias_of(&c.name) == col))
+                        {
+                            joined.push(x.name.as_str());
+                        }
+                    }
+                }
+                self.join_sides(&mut s, &joined)?;
+                let mut all = self.specs.clone();
+                for n in &read {
+                    let side = self.side(n)?;
+                    for spec in side.specs() {
+                        s.expr_as(
+                            Expr::col((Alias::new(*n), Alias::new(&spec.name))),
+                            Alias::new(&spec.name),
+                        );
+                        all.push(spec);
+                    }
+                }
+                specs = std::borrow::Cow::Owned(all);
+            }
             s.cond_where(q.condition);
             for (col, desc) in &q.order {
+                let dir = if *desc { Order::Desc } else { Order::Asc };
+                if self.column(col).is_err() {
+                    if let Some(x) = self
+                        .sides
+                        .iter()
+                        .find(|x| x.columns.iter().any(|c| &x.alias_of(&c.name) == col))
+                    {
+                        s.order_by((Alias::new(&x.name), Alias::new(col)), dir);
+                        continue;
+                    }
+                }
                 self.column(col)?;
-                s.order_by(
-                    column_name(self.schema.as_deref(), &self.table, col),
-                    if *desc { Order::Desc } else { Order::Asc },
-                );
+                s.order_by(column_name(self.schema.as_deref(), &self.table, col), dir);
             }
             if let Some(l) = q.limit {
                 s.limit(l);
@@ -329,13 +421,45 @@ impl DynEntity for TableEntity {
                 }
                 s.offset(o);
             }
-            let rows = db.query(db.backend().build(&s), &self.specs).await?;
-            Ok(rows.into_iter().map(|r| self.row(r)).collect())
+            let rows = db.query(db.backend().build(&s), &specs).await?;
+            if self.sides.is_empty() {
+                return Ok(rows.into_iter().map(|r| self.row(r)).collect());
+            }
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    specs
+                        .iter()
+                        .zip(r)
+                        .map(|(c, v)| (c.name.clone(), from_db_value(v)))
+                        .collect()
+                })
+                .collect())
         })
     }
 
     fn columns(&self) -> Vec<ColumnSpec> {
         self.specs.clone()
+    }
+
+    fn count_sides<'a>(
+        &'a self,
+        db: Db<'a>,
+        condition: Condition,
+        sides: Vec<String>,
+    ) -> BoxFut<'a, Result<u64, OrmError>> {
+        if sides.is_empty() {
+            return self.count(db, condition);
+        }
+        Box::pin(async move {
+            let mut s = Query::select();
+            s.expr_as(Expr::cust("COUNT(*)"), Alias::new("n"))
+                .from(self.table_name());
+            let names: Vec<&str> = sides.iter().map(String::as_str).collect();
+            self.join_sides(&mut s, &names)?;
+            s.cond_where(condition);
+            query_u64(db, db.backend().build(&s)).await
+        })
     }
 
     fn count<'a>(&'a self, db: Db<'a>, condition: Condition) -> BoxFut<'a, Result<u64, OrmError>> {

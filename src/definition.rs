@@ -316,6 +316,35 @@ pub struct ModelOptions {
     /// update and delete of the model passes through, by name.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub filters: IndexMap<String, GlobalFilter>,
+    /// Flattened 1:1 extension side tables, by name ([`crate::side`]): each
+    /// side's fields are the model's as `<name>.<field>`.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub sides: IndexMap<String, SideDefinition>,
+}
+
+/// One side table (`options.sides.<name>`, [`crate::side::SideTable`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideDefinition {
+    /// The schema the side table lives in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub table: String,
+    /// The side's key column (default: the owner's primary key column).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Its fields, by their own names (`category` for `reports.category`).
+    #[serde(default)]
+    pub define: IndexMap<String, FieldDefinition>,
+    /// The side shares the owner's soft-delete columns.
+    #[serde(default)]
+    pub soft_delete: bool,
+    /// A version column raised with the owner's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The side table's own row-level security.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rls: Option<crate::rls::RlsOptions>,
 }
 
 /// `options.version`: `true` / `false`, or the version field's name.
@@ -382,6 +411,7 @@ impl Default for ModelOptions {
             version: None,
             rls: None,
             filters: IndexMap::new(),
+            sides: IndexMap::new(),
         }
     }
 }
