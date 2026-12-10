@@ -1767,6 +1767,8 @@ excluded.
 | Sequelize `GEOMETRY` on any dialect with geometry support; filtered with Sequelize operators | PostGIS on Postgres only; GeoJSON in and out; only null checks and `withinDistance` filter it, and it cannot be sorted (§6.1) |
 | A role rule's `any` drops its branches' `set`s, so an `any` of `own` / `tenant` branches creates unscoped | The first forcing branch's values are forced and the row is re-checked against the OR (§11.2) |
 | `add` on a belongsTo / hasOne is not in the schema (and has no accessor to run) | Refused with an error (§9.6); a filter-form `remove` on one is refused too |
+| (not in gqlize) Flattened 1:1 extension side tables in other schemas (`<ext>.<field>`, per request) | Not implemented; designed in [`docs/design/extension-side-tables.md`](design/extension-side-tables.md) |
+| (not in gqlize) `time` / `jiff` instead of `chrono` | Not implemented; dates are `chrono` throughout (see the design note's §10) |
 
 ### 19.1 Notes on the code as it stands
 
