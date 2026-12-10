@@ -20,6 +20,10 @@ GraphQL-free model layer, over a pluggable database adapter:
   or gqlize `Definition`s kept as data. Models without a SeaORM entity run
   from their metadata (`table::TableEntity`) on any adapter. Associations (`belongsTo`, `hasOne`, `hasMany`,
   `belongsToMany`), soft delete, hooks (model and global), methods.
+- **Transactional write hooks.** Async `before_write` / `after_write`
+  hooks (`ormize::hook`, per model or for every model) run on the write's
+  own transaction, so audit, revision, numbering and search rows commit or
+  roll back with the record.
 - **Schemas.** `options.schema` (or a SeaORM entity's `schema_name`, or a
   Diesel `schema.table`) puts a model's table in a Postgres schema; every
   statement ormize builds, RLS DDL included, names it `schema.table`.

@@ -1091,6 +1091,53 @@ write the values; on an update they see the live row and what they write
 joins the values. Transforms run only on root creates and updates (never
 on nested relationship writes).
 
+### 10.5 Write hooks (`hook`)
+
+Async hooks around every row write, on the connection the write runs on.
+Under `mutate`, CSV uploads and imports that is the entry's transaction (a
+savepoint in a request's RLS transaction), so what a hook writes (audit
+log, revisions, numbering, search rows) commits or rolls back with the
+record, and a hook's error rolls the entry back. A direct `Writer::create`
+/ `update` / `delete` / `restore` runs on the `db` it is given: pass a
+transaction for atomicity.
+
+```rust
+pub trait WriteHook: Send + Sync {
+    fn before_write<'a>(&'a self, w: &'a mut BeforeWrite<'_>) -> BoxFut<'a, Result<(), OrmError>>;
+    fn after_write<'a>(&'a self, w: &'a AfterWrite<'_>) -> BoxFut<'a, Result<(), OrmError>>;
+}
+```
+
+Both default to doing nothing; `hook::before_write(|w| Box::pin(async move
+{ .. }))` and `hook::after_write(..)` wrap a closure. `BeforeWrite` and
+`AfterWrite` carry `db`, `registry`, `model`, `op` (`WriteOp::Create`,
+`Update`, `Delete`, `Restore`), `soft` (a delete that stamps the
+soft-delete columns), the request `context` and the operation's `args`.
+`BeforeWrite` adds `current` (the row as read; none for a create) and
+`values`: the field-keyed values about to be written (every value of a
+create, the changed fields of an update, the soft-delete columns of a soft
+delete or restore, nothing for a hard delete), which the hook may change
+(keys that are not fields are dropped). `AfterWrite` adds `before` and
+`after`: the row as the database now holds it, read back by key on the
+same connection (none after a hard delete).
+
+- **When.** `before_write` runs after the Sequelize-style hooks
+  (`beforeCreate` / `beforeUpdate` / `beforeSave`, …) and right before the
+  statement; `after_write` right after it, before `afterCreate` /
+  `afterUpdate` / `afterSave` / `afterDestroy` / `afterRestore`.
+- **Which writes.** Root and nested creates, updates, soft and hard
+  deletes, restores, and the key writes relationship verbs make (`set`,
+  `add`, `remove`, nested `restore`; `belongsToMany` join rows are not
+  model rows and run no hooks). A write the database refuses (no row
+  changed) runs no `after_write`.
+- **Where registered.** `Registry::write_hooks` (every model; `Models::
+  write_hook` for SeaORM registries) runs first, then
+  `Methods::write_hooks` (`ModelBuilder::write_hook`,
+  `ModelExtension::write_hook`), each in order.
+- **Cost.** A model with any write hook writes row by row (a multi-row key
+  update becomes one `UPDATE` per row) and reads each written row back;
+  without hooks, statements are as before.
+
 ---
 
 ## 11. Permissions

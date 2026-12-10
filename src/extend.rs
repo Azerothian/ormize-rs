@@ -246,6 +246,7 @@ pub struct ModelExtension {
     columns: Vec<ColumnExt>,
     relationships: Vec<RelExt>,
     hooks: Vec<(String, ModelHookFn)>,
+    write_hooks: Vec<Arc<dyn crate::hook::WriteHook>>,
     methods: Vec<MethodExt>,
     transforms: Vec<TransformExt>,
     ignore_fields: Vec<String>,
@@ -262,6 +263,7 @@ impl std::fmt::Debug for ModelExtension {
                 "hooks",
                 &self.hooks.iter().map(|(e, _)| e).collect::<Vec<_>>(),
             )
+            .field("write_hooks", &self.write_hooks.len())
             .field(
                 "methods",
                 &self.methods.iter().map(|m| &m.name).collect::<Vec<_>>(),
@@ -444,6 +446,13 @@ impl ModelExtension {
         self
     }
 
+    /// Add an async write hook that runs inside each row write's
+    /// transaction ([`crate::hook`]), after the model's earlier ones.
+    pub fn write_hook(mut self, hook: Arc<dyn crate::hook::WriteHook>) -> Self {
+        self.write_hooks.push(hook);
+        self
+    }
+
     /// Add an exposed query class method on this model.
     pub fn class_method<F, Fut>(
         mut self,
@@ -572,6 +581,7 @@ impl ModelExtension {
         self.columns.extend(other.columns);
         self.relationships.extend(other.relationships);
         self.hooks.extend(other.hooks);
+        self.write_hooks.extend(other.write_hooks);
         self.methods.extend(other.methods);
         self.transforms.extend(other.transforms);
         self.ignore_fields.extend(other.ignore_fields);
@@ -754,6 +764,9 @@ impl ModelExtensions {
                     .entry(event.clone())
                     .or_default()
                     .push(hook.clone());
+            }
+            for hook in &ext.write_hooks {
+                m.methods.write_hooks.push(hook.clone());
             }
 
             for method in &ext.methods {
