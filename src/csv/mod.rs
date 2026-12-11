@@ -10,7 +10,7 @@ pub mod upload;
 
 pub use read::{
     read_csv, read_csv_bytes, read_csv_reader, read_csv_with, CsvCells, CsvReadOptions, CsvRecord,
-    CsvTable,
+    CsvTable, RecordDelimiter,
 };
 pub use upload::{Columns, CsvOperation, CsvRequest, CsvRows, ImportFile, ImportPlan, RowArgs};
 

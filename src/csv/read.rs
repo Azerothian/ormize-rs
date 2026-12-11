@@ -3,7 +3,8 @@
 //!
 //! The parser follows csv-parse as ormize configures it (`bom`, a one-byte
 //! `delimiter`, `skip_empty_lines`, record delimiter discovered from the
-//! first line end), down to its error messages and line numbers.
+//! first line end), down to its error messages and line numbers. With
+//! [`RecordDelimiter::Any`] any line ending ends a record instead.
 
 use serde_json::Value;
 
@@ -16,6 +17,28 @@ pub struct CsvReadOptions {
     /// One character other than a quote or a newline (default `,`).
     pub delimiter: Option<String>,
     pub null: CsvNull,
+    pub record_delimiter: RecordDelimiter,
+    /// csv-parse's `relax_quotes`: a quote inside an unquoted field is data
+    /// (`5" screen`), and a quoted field whose closing quote is followed by
+    /// more text is kept as written, both quotes included (`"a"b` → `"a"b`),
+    /// where the default fails with `Invalid Opening Quote` / `Invalid
+    /// Closing Quote`. A field that starts with a quote is still quoted.
+    pub relax_quotes: bool,
+}
+
+/// What ends a record outside quotes. Inside quotes a line ending is always
+/// data and kept as written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecordDelimiter {
+    /// csv-parse's: the first line ending in the input (`\r\n`, `\n` or
+    /// `\r`) is the only one; another is data, or an error after a closing
+    /// quote.
+    #[default]
+    FirstLineEnding,
+    /// Any of `\r\n`, `\n` or `\r`, mixed freely (Excel's `\r\n` records
+    /// with `\n` in quoted cells, or tools that mix endings between
+    /// records). A `\r\n` counts as one line, in quotes too.
+    Any,
 }
 
 /// One row's cells by header name, in header order. With [`CsvNull::Marker`]
@@ -240,7 +263,13 @@ fn on_field(
 
 /// csv-parse over the whole input: every record, and the error that stopped
 /// it, if any.
-fn parse(buf: &[u8], delimiter: &[u8], caps: Caps) -> (Vec<Vec<String>>, Option<ParseFailure>) {
+fn parse(
+    buf: &[u8],
+    delimiter: &[u8],
+    record_delimiter: RecordDelimiter,
+    relax_quotes: bool,
+    caps: Caps,
+) -> (Vec<Vec<String>>, Option<ParseFailure>) {
     const CR: u8 = b'\r';
     const LF: u8 = b'\n';
     const QUOTE: u8 = b'"';
@@ -268,7 +297,11 @@ fn parse(buf: &[u8], delimiter: &[u8], caps: Caps) -> (Vec<Vec<String>>, Option<
             .into_iter()
             .find(|c| buf[pos.min(len)..].starts_with(c))
     };
+    let any = record_delimiter == RecordDelimiter::Any;
     let is_rd = |rd: Option<&[u8]>, pos: usize| -> usize {
+        if any {
+            return discover(pos).map_or(0, <[u8]>::len);
+        }
         match rd {
             Some(r) if buf[pos.min(len)..].starts_with(r) => r.len(),
             _ => 0,
@@ -307,7 +340,10 @@ fn parse(buf: &[u8], delimiter: &[u8], caps: Caps) -> (Vec<Vec<String>>, Option<
             rd = discover(pos);
         }
         let chr = buf[pos];
-        if chr == CR || chr == LF {
+        // csv-parse counts a quoted `\r\n` as two lines; `Any` as one (its
+        // LF does the counting). Outside quotes a `\r\n` is stepped over whole.
+        let quoted_crlf = any && quoting && chr == CR && buf.get(pos + 1) == Some(&LF);
+        if chr == LF || (chr == CR && !quoted_crlf) {
             was_row_delimiter = true;
         }
         if escaping {
@@ -322,7 +358,9 @@ fn parse(buf: &[u8], delimiter: &[u8], caps: Caps) -> (Vec<Vec<String>>, Option<
                 if quoting {
                     let next = buf.get(pos + 1);
                     let is_delim = buf[pos + 1..].starts_with(delimiter);
-                    let is_record = if rd.is_none() {
+                    let is_record = if any {
+                        is_rd(None, pos + 1) > 0
+                    } else if rd.is_none() {
                         rd = discover(pos + 1);
                         rd.is_some()
                     } else {
@@ -331,6 +369,16 @@ fn parse(buf: &[u8], delimiter: &[u8], caps: Caps) -> (Vec<Vec<String>>, Option<
                     if next.is_none() || is_delim || is_record {
                         quoting = false;
                         was_quoting = true;
+                        pos += 1;
+                        continue;
+                    }
+                    if relax_quotes {
+                        // csv-parse: the field so far, both quotes kept, and
+                        // read on unquoted
+                        quoting = false;
+                        was_quoting = true;
+                        field.insert(0, QUOTE);
+                        field.push(chr);
                         pos += 1;
                         continue;
                     }
@@ -346,6 +394,8 @@ fn parse(buf: &[u8], delimiter: &[u8], caps: Caps) -> (Vec<Vec<String>>, Option<
                             tail(pos, quoting),
                         )),
                     );
+                } else if relax_quotes && !field.is_empty() {
+                    // data, below
                 } else if !field.is_empty() {
                     let value = String::from_utf8_lossy(&field).into_owned();
                     return (
@@ -523,7 +573,13 @@ fn table(text: &[u8], limits: &CsvLimits, options: &CsvReadOptions) -> Result<Cs
         columns: limits.max_columns,
         cell_bytes: limits.max_cell_bytes,
     };
-    let (rows, failure) = parse(text, delimiter.as_bytes(), caps);
+    let (rows, failure) = parse(
+        text,
+        delimiter.as_bytes(),
+        options.record_delimiter,
+        options.relax_quotes,
+        caps,
+    );
     let failure = match failure {
         Some(f) if !f.late => return Err(f.error),
         other => other,
@@ -678,6 +734,7 @@ mod tests {
             &CsvReadOptions {
                 delimiter: Some(";".into()),
                 null: CsvNull::Empty,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -685,6 +742,182 @@ mod tests {
             t.records[0].cells,
             vec![("a".into(), None), ("b".into(), Some("1".into()))]
         );
+    }
+
+    /// Line endings and quotes: every record's fields, or the error message.
+    #[test]
+    fn line_endings_and_quotes() {
+        let first = CsvReadOptions::default();
+        let any = CsvReadOptions {
+            record_delimiter: RecordDelimiter::Any,
+            null: CsvNull::Empty,
+            ..Default::default()
+        };
+        let relaxed = CsvReadOptions {
+            relax_quotes: true,
+            null: CsvNull::Empty,
+            ..Default::default()
+        };
+        let relaxed_any = CsvReadOptions {
+            relax_quotes: true,
+            ..any.clone()
+        };
+        type Want = Result<Vec<Vec<&'static str>>, &'static str>;
+        // (options, text, header and records as raw fields)
+        let cases: Vec<(&CsvReadOptions, &str, Want)> = vec![
+            // Excel: `\r\n` records, `\n` inside a quoted cell
+            (
+                &any,
+                "a,b\r\n\"x\ny\",1\r\n2,3\r\n",
+                Ok(vec![vec!["a", "b"], vec!["x\ny", "1"], vec!["2", "3"]]),
+            ),
+            // the header's quoted cell holds `\n`
+            (
+                &any,
+                "\"a\nb\",c\r\n1,2\r\n3,4\r\n",
+                Ok(vec![vec!["a\nb", "c"], vec!["1", "2"], vec!["3", "4"]]),
+            ),
+            // records alternate `\r\n` and `\n`
+            (
+                &any,
+                "a,b\r\n1,2\n3,4\r\n5,6\n7,8",
+                Ok(vec![
+                    vec!["a", "b"],
+                    vec!["1", "2"],
+                    vec!["3", "4"],
+                    vec!["5", "6"],
+                    vec!["7", "8"],
+                ]),
+            ),
+            // a bare `\r` file, under either option
+            (
+                &any,
+                "a,b\r1,2\r3,4\r",
+                Ok(vec![vec!["a", "b"], vec!["1", "2"], vec!["3", "4"]]),
+            ),
+            (
+                &first,
+                "a,b\r1,2\r3,4\r",
+                Ok(vec![vec!["a", "b"], vec!["1", "2"], vec!["3", "4"]]),
+            ),
+            // no line ending after the last record, with and without quotes
+            (
+                &any,
+                "a,b\n1,2\r\n3,\"4\"",
+                Ok(vec![vec!["a", "b"], vec!["1", "2"], vec!["3", "4"]]),
+            ),
+            // a quoted `\r\n`, and a quoted bare `\r`, are kept as written
+            (
+                &any,
+                "a,b\n\"x\r\ny\",\"p\rq\"\n",
+                Ok(vec![vec!["a", "b"], vec!["x\r\ny", "p\rq"]]),
+            ),
+            (
+                &first,
+                "a,b\r\n\"x\r\ny\",1\r\n",
+                Ok(vec![vec!["a", "b"], vec!["x\r\ny", "1"]]),
+            ),
+            // a blank line of any ending is skipped
+            (
+                &any,
+                "a\r\n\n\r1\r\n\r\n",
+                Ok(vec![vec!["a"], vec!["1"]]),
+            ),
+            // the default keeps csv-parse's first line ending
+            (
+                &first,
+                "a,b\r\n\"x\ny\",1\r\n2,3\n4,5\r\n",
+                Err("Malformed CSV (line 5): Invalid Record Length: expect 2, got 3 on line 5"),
+            ),
+            (
+                &first,
+                "a,\"b\"\n1,\"2\"\r\n",
+                Err("Malformed CSV (line 2): Invalid Closing Quote: got \"\r\" at line 2 instead of delimiter, record delimiter, trimable character (if activated) or comment"),
+            ),
+            (
+                &any,
+                "a,\"b\"\n1,\"2\"\r\n",
+                Ok(vec![vec!["a", "b"], vec!["1", "2"]]),
+            ),
+            // a wrong-length record still says where, lines counted per ending
+            (
+                &any,
+                "a,b\r\n\"x\r\ny\",1\n\r2\r\n",
+                Err("Malformed CSV (line 5): Invalid Record Length: expect 2, got 1 on line 5"),
+            ),
+            // relaxed quotes: a bare quote mid-field, and ending a field
+            (
+                &relaxed,
+                "a,b\n5\" screen,1\n2,12\"\n",
+                Ok(vec![vec!["a", "b"], vec!["5\" screen", "1"], vec!["2", "12\""]]),
+            ),
+            (
+                &first,
+                "a,b\n5\" screen,1\n",
+                Err("Invalid Opening Quote: a quote is found on field 0 at line 2, value is \"5\""),
+            ),
+            // only a leading quote quotes: here the delimiter ends the field
+            (
+                &relaxed,
+                "a,b\n5\"x,y\"\n",
+                Ok(vec![vec!["a", "b"], vec!["5\"x", "y\""]]),
+            ),
+            // text after a closing quote: the field kept as written
+            (
+                &relaxed,
+                "a,b\n\"5\" screen,\"x\"\"y\"z\n",
+                Ok(vec![vec!["a", "b"], vec!["\"5\" screen", "\"x\"y\"z"]]),
+            ),
+            (
+                &first,
+                "a,b\n\"5\" screen,1\n",
+                Err("Malformed CSV (line 2): Invalid Closing Quote: got \" \" at line 2 instead of delimiter, record delimiter, trimable character (if activated) or comment"),
+            ),
+            // relaxed quotes with mixed line endings
+            (
+                &relaxed_any,
+                "a,b\r\n5\" x,\"q\ny\"\n6\",7\r8,9\"\r\n",
+                Ok(vec![
+                    vec!["a", "b"],
+                    vec!["5\" x", "q\ny"],
+                    vec!["6\"", "7"],
+                    vec!["8", "9\""],
+                ]),
+            ),
+            (
+                &relaxed,
+                "a,b\r\n5\" x,1\n6\",7\r\n",
+                Err("Malformed CSV (line 3): Invalid Record Length: expect 2, got 3 on line 3"),
+            ),
+        ];
+        for (i, (options, text, want)) in cases.into_iter().enumerate() {
+            let got = read_csv_bytes(text.as_bytes(), &CsvLimits::default(), options)
+                .map(|t| {
+                    let mut rows = vec![t.header.iter().map(String::as_str).collect::<Vec<_>>()];
+                    let n = t.header.len();
+                    for r in &t.records {
+                        assert_eq!(r.cells.len(), n, "case {i}");
+                    }
+                    rows.extend(t.records.iter().map(|r| {
+                        r.cells
+                            .iter()
+                            .map(|(_, v)| v.as_deref().unwrap_or(""))
+                            .collect::<Vec<_>>()
+                    }));
+                    rows.into_iter()
+                        .map(|r| r.into_iter().map(str::to_string).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| e.message);
+            let want = want
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|r| r.into_iter().map(str::to_string).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                })
+                .map_err(str::to_string);
+            assert_eq!(got, want, "case {i}");
+        }
     }
 
     /// Every limit and parse error: its code, and the counts a caller can
@@ -699,6 +932,7 @@ mod tests {
             ..Default::default()
         };
         struct Case {
+            any: bool,
             text: &'static str,
             code: &'static str,
             row: Option<u32>,
@@ -709,6 +943,7 @@ mod tests {
         let d = CsvDetail::default();
         let cases = [
             Case {
+                any: false,
                 text: "a,b\n1\n",
                 code: "CSV_PARSE",
                 row: None,
@@ -724,6 +959,7 @@ mod tests {
             },
             Case {
                 // a quoted line break: the line is not the row
+                any: false,
                 text: "a,b\n\"x\ny\",1\n2,3,4\n",
                 code: "CSV_PARSE",
                 row: None,
@@ -738,6 +974,7 @@ mod tests {
                 message: "Malformed CSV (line 4): Invalid Record Length: expect 2, got 3 on line 4",
             },
             Case {
+                any: false,
                 text: "a\n\"x",
                 code: "CSV_PARSE",
                 row: None,
@@ -746,6 +983,7 @@ mod tests {
                 message: "Malformed CSV (line 2): Quote Not Closed: the parsing is finished with an opening quote at line 2",
             },
             Case {
+                any: false,
                 text: "a\n1\n2\n3\n",
                 code: "CSV_TOO_MANY_ROWS",
                 row: None,
@@ -758,6 +996,7 @@ mod tests {
                 message: "The CSV has more than the 2-row limit",
             },
             Case {
+                any: false,
                 text: "a,b,c,d\n",
                 code: "CSV_TOO_MANY_COLUMNS",
                 row: None,
@@ -771,6 +1010,7 @@ mod tests {
                 message: "The CSV has more than the 3-column limit",
             },
             Case {
+                any: false,
                 text: "a,b,c\n1,2,3,4\n",
                 code: "CSV_TOO_MANY_COLUMNS",
                 row: Some(1),
@@ -784,6 +1024,7 @@ mod tests {
                 message: "The CSV has more than the 3-column limit",
             },
             Case {
+                any: false,
                 text: "a,b\n1,\"12345\"\n2,\"12\"\"456\"\n",
                 code: "CSV_CELL_TOO_LONG",
                 row: Some(2),
@@ -796,6 +1037,7 @@ mod tests {
                 message: "Row 2: the \"b\" cell is longer than the 5-byte limit",
             },
             Case {
+                any: false,
                 text: "a,longname\n",
                 code: "CSV_CELL_TOO_LONG",
                 row: None,
@@ -808,6 +1050,7 @@ mod tests {
                 message: "Header column 2 is longer than the 5-byte limit",
             },
             Case {
+                any: false,
                 text: "a,b\n123456,1\n",
                 code: "CSV_CELL_TOO_LONG",
                 row: Some(1),
@@ -819,10 +1062,46 @@ mod tests {
                 },
                 message: "Row 1: the \"a\" cell is longer than the 5-byte limit",
             },
+            // `Any`: the caps count rows and cells across mixed endings
+            Case {
+                any: true,
+                text: "a\r\n1\n\"x\r\ny\"\r3\r\n",
+                code: "CSV_TOO_MANY_ROWS",
+                row: None,
+                column: None,
+                detail: CsvDetail {
+                    record: Some(3),
+                    limit: Some(2),
+                    ..d
+                },
+                message: "The CSV has more than the 2-row limit",
+            },
+            Case {
+                // a quoted `\r\n` is two of the cell's bytes
+                any: true,
+                text: "a,b\n1,\"x\r\nyz\"\r\n2,\"x\r\nyzw\"\n",
+                code: "CSV_CELL_TOO_LONG",
+                row: Some(2),
+                column: Some("b"),
+                detail: CsvDetail {
+                    line: Some(5),
+                    limit: Some(5),
+                    ..d
+                },
+                message: "Row 2: the \"b\" cell is longer than the 5-byte limit",
+            },
         ];
+        let any = CsvReadOptions {
+            record_delimiter: RecordDelimiter::Any,
+            ..Default::default()
+        };
         for (i, c) in cases.iter().enumerate() {
-            let e =
-                read_csv_bytes(c.text.as_bytes(), &caps, &CsvReadOptions::default()).unwrap_err();
+            let options = if c.any {
+                &any
+            } else {
+                &CsvReadOptions::default()
+            };
+            let e = read_csv_bytes(c.text.as_bytes(), &caps, options).unwrap_err();
             assert_eq!(e.code, c.code, "case {i}");
             assert_eq!(e.message, c.message, "case {i}");
             assert_eq!(e.row, c.row, "case {i}");

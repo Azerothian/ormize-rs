@@ -51,7 +51,9 @@ GraphQL-free model layer, over a pluggable database adapter:
 - **CSV.** csv-parse-compatible reading (from an upload value, bytes or any
   `io::Read`), header paths, uploads in one transaction, multi-file imports
   with `@ref` tokens. Opt-in: NULL as an empty cell instead of `\N`, a
-  formula guard on export (OWASP CSV injection), `\n` line ends, caps on
+  formula guard on export (OWASP CSV injection), `\n` line ends on export,
+  reading files that mix `\r\n`, `\n` and `\r` line ends (as Excel writes
+  them), relaxed quotes (a stray `"` in an unquoted cell is data), caps on
   columns and cell length; read and limit errors carry their counts (row,
   line, field counts, limit) for callers to word.
 - **Read cache.** Pluggable store (`MemoryCacheStore` LRU), TTL, request
