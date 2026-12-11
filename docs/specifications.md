@@ -1710,7 +1710,7 @@ failures → `CSV_PARSE` (or a plain error for csv-parse codes without the
 `CSV_` prefix). Cells: empty cells are omitted; `\N` is NULL.
 
 The same reader over other inputs and options (`CsvReadOptions { delimiter,
-null }`, defaulting to `read_csv`'s):
+null, record_delimiter, relax_quotes }`, defaulting to `read_csv`'s):
 
 - `read_csv_with(upload, limits, &options)`: the JSON upload value.
 - `read_csv_bytes(&[u8], limits, &options)`: bytes the caller holds.
@@ -1719,6 +1719,26 @@ null }`, defaulting to `read_csv`'s):
 
 With `null: CsvNull::Empty` every column is in the row, an empty cell
 (quoted or not) is NULL and `\N` is plain text.
+
+`record_delimiter` says what ends a record outside quotes.
+`RecordDelimiter::FirstLineEnding` (the default, csv-parse's) takes the
+first line ending in the input (`\r\n`, `\n` or `\r`) as the only one;
+another ending is data, and after a closing quote it is `Invalid Closing
+Quote`. `RecordDelimiter::Any` ends a record at any of `\r\n`, `\n` or
+`\r`, mixed freely, so Excel's `\r\n` records with `\n` in quoted cells
+read, as do files that change endings between records. In either mode a
+line ending inside a quoted field is data, kept as written (a `\r\n` stays
+two bytes and counts toward `max_cell_bytes` as two), and a blank line is
+skipped. `line` counts every `\n` and lone `\r`; under `Any` a `\r\n` is one
+line in quotes too, where csv-parse counts two.
+
+`relax_quotes: true` is csv-parse's `relax_quotes`: a quote inside an
+unquoted field is data (`5" screen`, `12"`), where the default fails with
+`Invalid Opening Quote`; and a quoted field whose closing quote is followed
+by more text is kept as written, both quotes included (`"5" screen` reads
+`"5" screen`), where the default fails with `Invalid Closing Quote`. Only a
+quote at the start of a field opens a quoted field, so in `5"x,y"` the comma
+still separates two fields. Off by default.
 
 Caps, each off (`None`) by default: a record with more than `max_columns`
 fields (the header included) → `CSV_TOO_MANY_COLUMNS`; a cell longer than
