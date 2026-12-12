@@ -7,6 +7,12 @@
 //! Models described from SeaORM entities ([`crate::entity::model`]) run
 //! through the entity's own query API on this adapter ([`SeaRef`]); other
 //! models run as plain statements.
+//!
+//! Behind a Postgres pooler in transaction mode without prepared statement
+//! support (feature `postgres`), connect with
+//! `connect_for_transaction_pooling` (or apply `transaction_pooling_options`
+//! to your `ConnectOptions` and wrap the
+//! pool in [`super::transaction_pooling`]); see [`super::pooling`].
 
 use std::any::Any;
 use std::sync::Arc;
@@ -28,6 +34,54 @@ pub struct SeaOrm(pub DatabaseConnection);
 /// An ormize [`super::Pool`] over a SeaORM connection.
 pub fn pool(conn: DatabaseConnection) -> super::Pool {
     Arc::new(SeaOrm(conn))
+}
+
+/// `PgConnectOptions` for a pooler in transaction mode without prepared
+/// statement support: sqlx's statement cache off
+/// (`statement_cache_capacity(0)`, so no named statement outlives its
+/// transaction), and no `extra_float_digits` startup parameter, which
+/// PgBouncer refuses unless it is in its `ignore_startup_parameters`
+/// (Postgres 12 and later already send floats at full precision).
+///
+/// For composing with your own `ConnectOptions::map_sqlx_postgres_opts`
+/// function; [`transaction_pooling_options`] sets it alone.
+#[cfg(feature = "postgres")]
+pub fn transaction_pooling_pg_options(
+    o: sea_orm::sqlx::postgres::PgConnectOptions,
+) -> sea_orm::sqlx::postgres::PgConnectOptions {
+    o.statement_cache_capacity(0).extra_float_digits(None)
+}
+
+/// Set `opts` up for a pooler in transaction mode without prepared statement
+/// support ([`transaction_pooling_pg_options`]). This replaces any
+/// `map_sqlx_postgres_opts` function set before; call that yourself with
+/// [`transaction_pooling_pg_options`] composed in to keep one. Wrap the pool
+/// in [`super::transaction_pooling`] too, or use
+/// [`connect_for_transaction_pooling`].
+///
+/// Avoid `ConnectOptions::set_schema_search_path` (a session `SET` run once
+/// per client connection, which other server connections never see; ormize
+/// names `schema.table` itself) and `ConnectOptions::statement_timeout` (a
+/// startup `options` parameter PgBouncer refuses; set it on the role or
+/// database instead).
+#[cfg(feature = "postgres")]
+pub fn transaction_pooling_options(
+    opts: &mut sea_orm::ConnectOptions,
+) -> &mut sea_orm::ConnectOptions {
+    opts.map_sqlx_postgres_opts(transaction_pooling_pg_options)
+}
+
+/// Connect for a pooler in transaction mode without prepared statement
+/// support: `opts` with [`transaction_pooling_options`], the pool wrapped in
+/// [`super::transaction_pooling`].
+#[cfg(feature = "postgres")]
+pub async fn connect_for_transaction_pooling(
+    opts: impl Into<sea_orm::ConnectOptions>,
+) -> Result<super::Pool, OrmError> {
+    let mut opts = opts.into();
+    transaction_pooling_options(&mut opts);
+    let conn = sea_orm::Database::connect(opts).await?;
+    Ok(super::transaction_pooling(pool(conn)))
 }
 
 impl From<DbBackend> for Backend {
@@ -319,31 +373,60 @@ impl Transaction for SeaOrmTxn {
 }
 
 /// A [`Db`] as SeaORM sees it, for running a SeaORM entity's own queries.
+/// Call [`SeaRef::finish`] once the queries succeeded.
 pub enum SeaRef<'a> {
     Conn(&'a DatabaseConnection),
     Txn(RwLockReadGuard<'a, Option<DatabaseTransaction>>),
+    /// A transaction of its own, for a pool behind
+    /// [`super::TransactionPooling`]: committed by [`SeaRef::finish`], rolled
+    /// back when dropped.
+    Own(DatabaseTransaction),
+}
+
+/// The SeaORM connection behind `db`, through a
+/// [`super::TransactionPooling`] wrapper.
+fn sea_orm_pool(db: Db<'_>) -> Option<(&SeaOrm, bool)> {
+    let any = db.as_any();
+    if let Some(c) = any.downcast_ref::<SeaOrm>() {
+        return Some((c, false));
+    }
+    let p = any.downcast_ref::<super::TransactionPooling>()?;
+    p.inner()
+        .as_any()
+        .downcast_ref::<SeaOrm>()
+        .map(|c| (c, true))
 }
 
 /// Whether `db` is a SeaORM connection or transaction.
 pub fn is_sea_orm(db: Db<'_>) -> bool {
-    let any = db.as_any();
-    any.is::<SeaOrm>() || any.is::<SeaOrmTxn>()
+    db.as_any().is::<SeaOrmTxn>() || sea_orm_pool(db).is_some()
 }
 
 impl<'a> SeaRef<'a> {
     /// The SeaORM side of `db`; an error when `db` belongs to another
     /// adapter.
     pub async fn of(db: Db<'a>) -> Result<SeaRef<'a>, OrmError> {
-        let any = db.as_any();
-        if let Some(c) = any.downcast_ref::<SeaOrm>() {
-            return Ok(SeaRef::Conn(&c.0));
+        if let Some((c, own)) = sea_orm_pool(db) {
+            return Ok(if own {
+                SeaRef::Own(c.0.begin().await?)
+            } else {
+                SeaRef::Conn(&c.0)
+            });
         }
-        if let Some(t) = any.downcast_ref::<SeaOrmTxn>() {
+        if let Some(t) = db.as_any().downcast_ref::<SeaOrmTxn>() {
             return Ok(SeaRef::Txn(t.open().await?));
         }
         Err(OrmError::msg(
             "a model described from a SeaORM entity needs the SeaORM adapter",
         ))
+    }
+
+    /// Done: commits a transaction of its own ([`SeaRef::Own`]).
+    pub async fn finish(self) -> Result<(), OrmError> {
+        match self {
+            SeaRef::Own(t) => Ok(t.commit().await?),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -360,6 +443,10 @@ macro_rules! with_sea {
             }
             $crate::adapter::sea_orm::SeaRef::Txn(g) => {
                 let $c = g.as_ref().expect("open");
+                $body
+            }
+            $crate::adapter::sea_orm::SeaRef::Own(t) => {
+                let $c = t;
                 $body
             }
         }

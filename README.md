@@ -10,6 +10,9 @@ GraphQL-free model layer, over a pluggable database adapter:
   (feature `diesel`, a `diesel-async` + `deadpool` pool running Postgres and
   MySQL natively async on Tokio, and SQLite via `SyncConnectionWrapper`).
   Transactions nest as savepoints on both.
+- **Transaction pooling.** Works behind PgBouncer / Supavisor in
+  transaction mode; an opt-in mode for poolers without prepared statement
+  support (see [Postgres poolers](#postgres-poolers-pgbouncer-supavisor)).
 - **Read replicas.** `adapter::replicas::ReadReplicas::new(primary,
   replicas)` sends each `SELECT` outside a transaction to the next replica
   (round robin) and everything else, transactions included, to the primary,
@@ -63,6 +66,48 @@ GraphQL-free model layer, over a pluggable database adapter:
   and SeaORM entities with chrono fields; without it (the default) nothing in
   ormize depends on chrono.
 
+## Postgres poolers (PgBouncer, Supavisor)
+
+ormize keeps no session state: RLS settings are `set_config(…, true)` and
+the role `SET LOCAL ROLE`, per transaction; locks are
+`pg_advisory_xact_lock`; no `SET`, `LISTEN` / `NOTIFY`, temporary tables or
+`lastval()`. Session-mode pooling needs nothing. In **transaction mode**
+(PgBouncer `pool_mode = transaction`, Supavisor transaction mode) the drivers'
+prepared statements are what can break (`prepared statement "sqlx_s_1" does
+not exist` / `already exists`):
+
+- **PgBouncer 1.21 or later with `max_prepared_statements > 0`** (or a
+  Supavisor release that supports named prepared statements in transaction
+  mode; check yours): nothing to set. Only that PgBouncer setup is tested
+  here. Use the adapters as for
+  a direct connection. With SeaORM, PgBouncer refuses sqlx's
+  `extra_float_digits` startup parameter unless it is listed in
+  `ignore_startup_parameters`; or drop it with
+  `ConnectOptions::map_sqlx_postgres_opts(|o| o.extra_float_digits(None))`.
+- **Otherwise** (older PgBouncer, `max_prepared_statements = 0`): connect
+  with `adapter::sea_orm::connect_for_transaction_pooling(opts)` or
+  `adapter::diesel::connect_for_transaction_pooling::<AsyncPgConnection>(url)`.
+  They turn the driver's statement cache off and wrap the pool in
+  `adapter::transaction_pooling`, which runs each statement issued outside a
+  transaction in a transaction of its own (a `BEGIN` and a `COMMIT` more), so
+  parse, bind and execute reach one server connection. Turning the cache off
+  alone is not enough: sqlx then parses and binds the unnamed statement in
+  separate round trips, which can reach different server connections. To
+  build the pieces yourself: `adapter::sea_orm::transaction_pooling_options`
+  (or `transaction_pooling_pg_options` to compose with your own
+  `map_sqlx_postgres_opts`), `adapter::diesel::manager_config_for_transaction_pooling`,
+  then `adapter::transaction_pooling(pool)`. Wrap each pool, replicas
+  included, before handing them to `ReadReplicas`.
+- Behind a transaction-mode pooler, avoid SeaORM's
+  `ConnectOptions::set_schema_search_path` (a session `SET`; ormize names
+  `schema.table` itself) and `ConnectOptions::statement_timeout` (a startup
+  `options` parameter PgBouncer refuses; set it on the role or database).
+- Run migrations and startup DDL (`rls::generate_rls_sql`, table creation)
+  over a direct or session-mode connection where you can.
+
+`tests/transaction_pooling.rs` runs both adapters through PgBouncers set up
+each way (`ORMIZE_PGBOUNCER`, `ORMIZE_PGBOUNCER_PREPARED`); see its header.
+
 [gqlize-rs](https://github.com/Azerothian/gqlize-rs) builds the GraphQL
 schema on top of it; [parton-rs](https://github.com/Azerothian/parton-rs)
 serves that as a sandwich slice.
@@ -84,6 +129,9 @@ cargo test --no-default-features --features diesel,sqlite   # Diesel alone
 ORMIZE_PG_A=postgres://.../a ORMIZE_PG_B=postgres://.../b \
 ORMIZE_MYSQL_A=mysql://.../a ORMIZE_MYSQL_B=mysql://.../b \
   cargo test --all-features --test adapters
+# through PgBouncer in transaction mode: prepared statements off / on
+ORMIZE_PGBOUNCER=postgres://.../a ORMIZE_PGBOUNCER_PREPARED=postgres://.../a \
+  cargo test --all-features --test transaction_pooling
 cargo clippy --all-targets --all-features -- -D warnings
 GQLIZE_SRC=/path/to/gqlize tests/rls/regen.sh tests/rls/fixtures/<name>.json
 ```

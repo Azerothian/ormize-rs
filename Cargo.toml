@@ -22,6 +22,7 @@ diesel = [
     "diesel/numeric",
     "diesel/32-column-tables",
     "diesel-async/deadpool",
+    "dep:tokio-postgres",
     "tokio/rt",
 ]
 # databases, for whichever adapters are on
@@ -39,6 +40,10 @@ sea-query = { version = "~1.0.0", default-features = false, features = ["thread-
 sea-orm = { version = "2.0.4", optional = true, default-features = false, features = ["runtime-tokio", "macros", "with-json", "with-time", "with-rust_decimal", "with-uuid"] }
 diesel = { version = "2.4", optional = true, default-features = false }
 diesel-async = { version = "0.10", optional = true, default-features = false }
+# the Diesel Postgres connection's own client, opened inside a transaction
+# for transaction pooling (`adapter::diesel::connect_for_transaction_pooling`);
+# the version diesel-async uses
+tokio-postgres = { version = "0.7.10", optional = true }
 bigdecimal = { version = "0.4", optional = true }
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

@@ -16,6 +16,9 @@
 //!
 //! - [`replicas`]: a primary with read replicas ([`replicas::ReadReplicas`]),
 //!   over connections of any adapter.
+//! - [`pooling`]: behind a Postgres pooler in transaction mode (PgBouncer,
+//!   Supavisor) without prepared statement support
+//!   ([`pooling::transaction_pooling`]).
 //!
 //! Models from gqlize [`crate::Definition`]s, or described from Diesel tables
 //! ([`diesel::model`]), run through [`crate::table::TableEntity`] on any
@@ -32,9 +35,12 @@ use crate::OrmError;
 
 #[cfg(feature = "diesel")]
 pub mod diesel;
+pub mod pooling;
 pub mod replicas;
 #[cfg(feature = "sea-orm")]
 pub mod sea_orm;
+
+pub use pooling::{transaction_pooling, TransactionPooling};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

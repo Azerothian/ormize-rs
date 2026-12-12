@@ -163,6 +163,7 @@ where
             }
             let r = SeaRef::of(db.for_reads()).await?;
             let models = with_sea!(r, |c| select.all(c).await)?;
+            r.finish().await?;
             Ok(models.iter().map(model_json::<E>).collect())
         })
     }
@@ -184,10 +185,9 @@ where
         }
         Box::pin(async move {
             let r = SeaRef::of(db.for_reads()).await?;
-            Ok(with_sea!(r, |c| E::find()
-                .filter(condition)
-                .count(c)
-                .await)?)
+            let n = with_sea!(r, |c| E::find().filter(condition).count(c).await)?;
+            r.finish().await?;
+            Ok(n)
         })
     }
 
@@ -207,6 +207,7 @@ where
             }
             let r = SeaRef::of(db.for_writes()).await?;
             let model = with_sea!(r, |c| am.insert(c).await)?;
+            r.finish().await?;
             Ok(model_json::<E>(&model))
         })
     }
@@ -233,7 +234,9 @@ where
                 );
             }
             let r = SeaRef::of(db.for_writes()).await?;
-            Ok(with_sea!(r, |c| q.exec(c).await)?.rows_affected)
+            let n = with_sea!(r, |c| q.exec(c).await)?.rows_affected;
+            r.finish().await?;
+            Ok(n)
         })
     }
 
@@ -243,7 +246,10 @@ where
         }
         Box::pin(async move {
             let r = SeaRef::of(db.for_writes()).await?;
-            Ok(with_sea!(r, |c| E::delete_many().filter(condition).exec(c).await)?.rows_affected)
+            let n =
+                with_sea!(r, |c| E::delete_many().filter(condition).exec(c).await)?.rows_affected;
+            r.finish().await?;
+            Ok(n)
         })
     }
 

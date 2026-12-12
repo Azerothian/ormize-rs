@@ -6,7 +6,10 @@
 //! Values are always bound (`set_config($1, $2, true)`), never interpolated;
 //! the role is validated and double-quoted. Everything is transaction-scoped
 //! (`true` / `LOCAL`): session-level `SET` would carry one request's identity
-//! into the next user of a pooled connection.
+//! into the next user of a pooled connection. That also makes it safe behind
+//! a pooler in transaction mode ([`crate::adapter::pooling`]), where
+//! consecutive transactions of one client may run on different server
+//! connections.
 
 use super::{is_role_name, is_setting_name, js_number, RlsError};
 
@@ -258,6 +261,15 @@ impl RlsTransaction {
 
 /// Before commit / rollback, defence in depth (both are transaction-scoped
 /// anyway): `RESET ROLE`, then each setting back to `''`.
+///
+/// Run them inside the transaction, before it ends: they act on that
+/// transaction's own server connection, so they are harmless behind a
+/// pooler in transaction mode (PgBouncer, Supavisor) and nothing depends on
+/// them. Never run them after the transaction, as statements of their own:
+/// behind such a pooler they would reach whichever server connection is
+/// free, not the one the transaction used. Isolation between requests
+/// comes from `set_config(…, true)` and `SET LOCAL ROLE` ending with the
+/// transaction, not from this reset.
 pub fn reset_statements<I, K>(setting_names: I) -> Vec<RlsStatement>
 where
     I: IntoIterator<Item = K>,

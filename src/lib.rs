@@ -5,7 +5,9 @@
 //!
 //! - [`adapter`]: where statements run. [SeaORM](https://www.sea-ql.org/SeaORM/)
 //!   (feature `sea-orm`, default) or [Diesel](https://diesel.rs/) (feature
-//!   `diesel`); every statement is built with sea-query.
+//!   `diesel`); every statement is built with sea-query. Behind a Postgres
+//!   pooler in transaction mode (PgBouncer, Supavisor), see
+//!   [`adapter::pooling`].
 //! - [`entity`]: the type-erased operations the engine runs, and SeaORM
 //!   entities described as gqlize models (Rust-first).
 //! - [`table`]: a model run from its metadata alone, on any adapter
