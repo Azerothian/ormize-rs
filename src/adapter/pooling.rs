@@ -43,7 +43,9 @@
 //!    of an uncached statement) all reach one server connection. The
 //!    adapters' `connect_for_transaction_pooling` do both
 //!    (`adapter::sea_orm::connect_for_transaction_pooling`,
-//!    `adapter::diesel::connect_for_transaction_pooling`). It costs a
+//!    `adapter::diesel::connect_for_transaction_pooling`; for
+//!    `AsyncPgConnection` with the feature `diesel-postgres-pooling`). It
+//!    costs a
 //!    `BEGIN` and a `COMMIT` per such statement; statements already in a
 //!    transaction run as they are.
 //!

@@ -86,7 +86,11 @@ not exist` / `already exists`):
   `ConnectOptions::map_sqlx_postgres_opts(|o| o.extra_float_digits(None))`.
 - **Otherwise** (older PgBouncer, `max_prepared_statements = 0`): connect
   with `adapter::sea_orm::connect_for_transaction_pooling(opts)` or
-  `adapter::diesel::connect_for_transaction_pooling::<AsyncPgConnection>(url)`.
+  `adapter::diesel::connect_for_transaction_pooling::<AsyncPgConnection>(url)`
+  (Diesel on Postgres needs the feature `diesel-postgres-pooling`, which
+  opens each connection with its own `tokio-postgres` client inside a
+  transaction, since diesel-async prepares its set-up statements; without
+  it the call does not compile).
   They turn the driver's statement cache off and wrap the pool in
   `adapter::transaction_pooling`, which runs each statement issued outside a
   transaction in a transaction of its own (a `BEGIN` and a `COMMIT` more), so

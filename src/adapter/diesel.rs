@@ -69,19 +69,36 @@ where
     /// The id the last `INSERT` generated (0 when the database has no such
     /// notion: Postgres uses `RETURNING`).
     fn last_insert_id(&mut self) -> BoxFut<'_, QueryResult<u64>>;
-    /// Open a connection for a pooler in transaction mode without prepared
-    /// statement support. Postgres opens it inside a transaction, since
-    /// `diesel-async` prepares its set-up statements; elsewhere, as
-    /// `establish`.
-    fn establish_for_transaction_pooling(
-        url: &str,
-    ) -> BoxFut<'_, ::diesel::ConnectionResult<Self>> {
-        Box::pin(Self::establish(url))
-    }
     /// Settings every new connection gets (SQLite turns foreign keys on, as
     /// sqlx does).
     fn on_connect(&mut self) -> BoxFut<'_, QueryResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// A [`DieselConn`] that can run behind a Postgres pooler in transaction
+/// mode without prepared statement support ([`connect_for_transaction_pooling`],
+/// [`super::pooling`]). SQLite and MySQL connections always are;
+/// `AsyncPgConnection` with the feature `diesel-postgres-pooling`, which
+/// opens the connection with its own `tokio-postgres` client (kept out of
+/// other builds).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot run in transaction pooling mode in this build",
+    note = "for `AsyncPgConnection`, enable ormize's `diesel-postgres-pooling` feature"
+)]
+pub trait TransactionPoolingConn: DieselConn
+where
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, Self, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<Self::Backend>,
+{
+    /// Open a connection for transaction pooling. Postgres opens it inside a
+    /// transaction, since `diesel-async` prepares its set-up statements;
+    /// elsewhere, as `establish`.
+    fn establish_for_transaction_pooling(
+        url: &str,
+    ) -> BoxFut<'_, ::diesel::ConnectionResult<Self>> {
+        Box::pin(Self::establish(url))
     }
 }
 
@@ -154,7 +171,17 @@ where
         ::diesel_async::methods::LoadQuery<'a, C, i32>,
     ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
 {
-    setup_config::<C>(false)
+    setup_config::<C>(establish::<C>, false)
+}
+
+fn establish<C>(url: &str) -> BoxFut<'_, ::diesel::ConnectionResult<C>>
+where
+    C: DieselConn,
+    for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
+        ::diesel_async::methods::LoadQuery<'a, C, i32>,
+    ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
+{
+    Box::pin(C::establish(url))
 }
 
 /// [`manager_config`] for a pooler in transaction mode without prepared
@@ -164,15 +191,21 @@ where
 /// [`connect_for_transaction_pooling`]; see [`super::pooling`].
 pub fn manager_config_for_transaction_pooling<C>() -> ManagerConfig<C>
 where
-    C: DieselConn,
+    C: TransactionPoolingConn,
     for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
         ::diesel_async::methods::LoadQuery<'a, C, i32>,
     ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
 {
-    setup_config::<C>(true)
+    setup_config::<C>(C::establish_for_transaction_pooling, true)
 }
 
-fn setup_config<C>(no_statement_cache: bool) -> ManagerConfig<C>
+/// A new connection's set-up: `establish` it, then [`DieselConn::on_connect`];
+/// for transaction pooling (`no_statement_cache`) without a statement cache,
+/// and checked on recycling with the simple query protocol.
+fn setup_config<C>(
+    establish: for<'u> fn(&'u str) -> BoxFut<'u, ::diesel::ConnectionResult<C>>,
+    no_statement_cache: bool,
+) -> ManagerConfig<C>
 where
     C: DieselConn,
     for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
@@ -193,13 +226,10 @@ where
     config.custom_setup = Box::new(move |url| {
         let url = url.to_string();
         Box::pin(async move {
-            let mut conn = if no_statement_cache {
-                let mut conn = C::establish_for_transaction_pooling(&url).await?;
+            let mut conn = establish(&url).await?;
+            if no_statement_cache {
                 conn.set_prepared_statement_cache_size(::diesel::connection::CacheSize::Disabled);
-                conn
-            } else {
-                C::establish(&url).await?
-            };
+            }
             conn.on_connect()
                 .await
                 .map_err(|e| ::diesel::ConnectionError::BadConnection(e.to_string()))?;
@@ -283,7 +313,7 @@ where
 /// pool wrapped in [`super::transaction_pooling`]. See [`super::pooling`].
 pub async fn connect_for_transaction_pooling<C>(url: &str) -> Result<super::Pool, OrmError>
 where
-    C: DieselConn,
+    C: TransactionPoolingConn,
     for<'a> ::diesel::dsl::select<::diesel::dsl::AsExprOf<i32, ::diesel::sql_types::Integer>>:
         ::diesel_async::methods::LoadQuery<'a, C, i32>,
     ::diesel::query_builder::SqlQuery: ::diesel::query_builder::QueryFragment<C::Backend>,
@@ -727,6 +757,8 @@ mod sqlite {
         }
     }
 
+    impl super::TransactionPoolingConn for AsyncSqliteConnection {}
+
     impl DieselConn for AsyncSqliteConnection {
         const BACKEND: Backend = Backend::Sqlite;
 
@@ -856,9 +888,8 @@ mod postgres {
         }
     }
 
-    impl DieselConn for AsyncPgConnection {
-        const BACKEND: Backend = Backend::Postgres;
-
+    #[cfg(feature = "diesel-postgres-pooling")]
+    impl super::TransactionPoolingConn for AsyncPgConnection {
         /// `diesel-async` sets a new connection up (`SET TIME ZONE`, `SET
         /// CLIENT_ENCODING`) with named prepared statements, each parsed and
         /// executed in separate round trips: behind a pooler in transaction
@@ -905,6 +936,10 @@ mod postgres {
                 Ok(conn)
             })
         }
+    }
+
+    impl DieselConn for AsyncPgConnection {
+        const BACKEND: Backend = Backend::Postgres;
 
         fn run_query(&mut self, stmt: Stmt) -> BoxFut<'_, QueryResult<Vec<DynRow>>> {
             Box::pin(async move { boxed(stmt).load(self).await })
@@ -1041,6 +1076,8 @@ mod mysql {
             Ok(DynRow(out))
         }
     }
+
+    impl super::TransactionPoolingConn for AsyncMysqlConnection {}
 
     impl DieselConn for AsyncMysqlConnection {
         const BACKEND: Backend = Backend::MySql;

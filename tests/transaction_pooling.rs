@@ -360,7 +360,7 @@ async fn through_pgbouncer_sea_orm() {
     rls_does_not_leak(pool, "tp_notes_sea_rls", "ormize_tp_sea").await;
 }
 
-#[cfg(all(feature = "diesel", feature = "postgres"))]
+#[cfg(feature = "diesel-postgres-pooling")]
 #[tokio::test(flavor = "multi_thread")]
 async fn through_pgbouncer_diesel() {
     let Ok(url) = std::env::var("ORMIZE_PGBOUNCER") else {

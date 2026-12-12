@@ -22,9 +22,13 @@ diesel = [
     "diesel/numeric",
     "diesel/32-column-tables",
     "diesel-async/deadpool",
-    "dep:tokio-postgres",
     "tokio/rt",
 ]
+# Diesel on Postgres behind a pooler in transaction mode without prepared
+# statement support (`adapter::diesel::connect_for_transaction_pooling`):
+# the connection is opened with its own tokio-postgres client, which only
+# this feature compiles in.
+diesel-postgres-pooling = ["diesel", "postgres", "dep:tokio-postgres"]
 # databases, for whichever adapters are on
 sqlite = ["sea-orm?/sqlx-sqlite", "diesel?/sqlite", "diesel-async?/sqlite"]
 postgres = ["sea-orm?/sqlx-postgres", "sea-orm?/runtime-tokio-rustls", "diesel-async?/postgres"]
@@ -40,9 +44,7 @@ sea-query = { version = "~1.0.0", default-features = false, features = ["thread-
 sea-orm = { version = "2.0.4", optional = true, default-features = false, features = ["runtime-tokio", "macros", "with-json", "with-time", "with-rust_decimal", "with-uuid"] }
 diesel = { version = "2.4", optional = true, default-features = false }
 diesel-async = { version = "0.10", optional = true, default-features = false }
-# the Diesel Postgres connection's own client, opened inside a transaction
-# for transaction pooling (`adapter::diesel::connect_for_transaction_pooling`);
-# the version diesel-async uses
+# feature `diesel-postgres-pooling`; the version diesel-async uses
 tokio-postgres = { version = "0.7.10", optional = true }
 bigdecimal = { version = "0.4", optional = true }
 indexmap = { version = "2", features = ["serde"] }
